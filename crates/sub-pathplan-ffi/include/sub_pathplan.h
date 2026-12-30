@@ -15,9 +15,9 @@ extern "C" {
 #endif
 
 #define SUB_PATHPLAN_VERSION_MAJOR 0
-#define SUB_PATHPLAN_VERSION_MINOR 1
+#define SUB_PATHPLAN_VERSION_MINOR 2
 #define SUB_PATHPLAN_VERSION_PATCH 0
-#define SUB_PATHPLAN_VERSION_STRING "0.1.0"
+#define SUB_PATHPLAN_VERSION_STRING "0.2.0"
 
 /* Return codes for functions returning int32_t. */
 #define SUB_PATHPLAN_OK 0
