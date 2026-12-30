@@ -1,0 +1,330 @@
+//! Integration tests for the `sub-pathplan` CLI covering all 5 subcommands and error exit codes.
+
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde_json::Value;
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = env::temp_dir().join(format!(
+            "sub-pathplan-cli-test-{}-{seq}-{tag}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).expect("create temp test dir");
+        Self { path }
+    }
+
+    fn join(&self, name: &str) -> PathBuf {
+        self.path.join(name)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn bin_path() -> PathBuf {
+    if let Some(p) = option_env!("CARGO_BIN_EXE_sub-pathplan") {
+        return PathBuf::from(p);
+    }
+    if let Ok(p) = env::var("CARGO_BIN_EXE_sub-pathplan") {
+        return PathBuf::from(p);
+    }
+    let mut path = env::current_exe().expect("current test exe path");
+    path.pop(); // strip test binary name
+    if path.ends_with("deps") {
+        path.pop();
+    }
+    path.push(format!("sub-pathplan{}", env::consts::EXE_SUFFIX));
+    path
+}
+
+fn run_cli(args: &[&str]) -> Output {
+    Command::new(bin_path())
+        .args(args)
+        .output()
+        .expect("spawn sub-pathplan binary")
+}
+
+#[test]
+fn plan_and_validate_roundtrip_and_hazard_rejection() {
+    let dir = TempDir::new("plan-validate");
+    let input_path = dir.join("input.json");
+    let plan_path = dir.join("plan.json");
+
+    // Emit the deterministic small-ramp MissionInput JSON.
+    let emit_out = run_cli(&[
+        "plan",
+        "--preset",
+        "small-ramp",
+        "--emit-input",
+        "--output",
+        input_path.to_str().unwrap(),
+    ]);
+    assert!(
+        emit_out.status.success(),
+        "emit-input failed: {}",
+        String::from_utf8_lossy(&emit_out.stderr)
+    );
+
+    // Plan from the JSON file.
+    let plan_out = run_cli(&[
+        "plan",
+        "--input",
+        input_path.to_str().unwrap(),
+        "--output",
+        plan_path.to_str().unwrap(),
+    ]);
+    assert!(
+        plan_out.status.success(),
+        "plan failed: {}",
+        String::from_utf8_lossy(&plan_out.stderr)
+    );
+
+    let plan_json: Value =
+        serde_json::from_str(&fs::read_to_string(&plan_path).unwrap()).expect("valid plan JSON");
+    assert!(!plan_json["sorties"].as_array().unwrap().is_empty());
+    assert!(plan_json["total_energy_wh"].as_f64().unwrap() > 0.0);
+    assert!(plan_json["field_efficiency_pct"].as_f64().unwrap() > 0.0);
+
+    // Validate input + plan passes with exit 0.
+    let val_ok = run_cli(&[
+        "validate",
+        "--input",
+        input_path.to_str().unwrap(),
+        "--plan",
+        plan_path.to_str().unwrap(),
+    ]);
+    assert!(
+        val_ok.status.success(),
+        "validate failed: {}",
+        String::from_utf8_lossy(&val_ok.stderr)
+    );
+    let val_report: Value = serde_json::from_slice(&val_ok.stdout).expect("valid report JSON");
+    assert_eq!(val_report["is_valid"], Value::Bool(true));
+    assert!(val_report["violations"].as_array().unwrap().is_empty());
+
+    // Tamper plan (drop all sorties) -> validate must exit non-zero with structured violations.
+    let mut bad_plan = plan_json.clone();
+    bad_plan["sorties"] = Value::Array(Vec::new());
+    let bad_plan_path = dir.join("bad_plan.json");
+    fs::write(&bad_plan_path, serde_json::to_string(&bad_plan).unwrap()).unwrap();
+
+    let val_bad = run_cli(&[
+        "validate",
+        "--input",
+        input_path.to_str().unwrap(),
+        "--plan",
+        bad_plan_path.to_str().unwrap(),
+    ]);
+    assert_eq!(val_bad.status.code(), Some(1));
+    let bad_report: Value =
+        serde_json::from_slice(&val_bad.stdout).expect("structured violation JSON");
+    assert_eq!(bad_report["is_valid"], Value::Bool(false));
+    assert!(!bad_report["violations"].as_array().unwrap().is_empty());
+
+    // Steep slope hazard: lower max_long_slope_pct below the 10% ramp grade -> both plan and validate fail.
+    let mut hazard_input: Value =
+        serde_json::from_str(&fs::read_to_string(&input_path).unwrap()).unwrap();
+    hazard_input["robot"]["max_long_slope_pct"] = serde_json::json!(5.0);
+    let hazard_path = dir.join("hazard_input.json");
+    fs::write(&hazard_path, serde_json::to_string(&hazard_input).unwrap()).unwrap();
+
+    let plan_hazard = run_cli(&["plan", "--input", hazard_path.to_str().unwrap()]);
+    assert_eq!(plan_hazard.status.code(), Some(1));
+
+    let val_hazard = run_cli(&["validate", "--input", hazard_path.to_str().unwrap()]);
+    assert_eq!(val_hazard.status.code(), Some(1));
+    let hazard_report: Value = serde_json::from_slice(&val_hazard.stdout).unwrap();
+    assert_eq!(hazard_report["is_valid"], Value::Bool(false));
+    assert_eq!(hazard_report["violations"][0]["code"], "SLOPE_EXCEEDED");
+}
+
+#[test]
+fn simulate_energy_plan_csv_and_polyline_json() {
+    let dir = TempDir::new("sim-energy");
+    let plan_path = dir.join("plan.json");
+
+    let plan_out = run_cli(&[
+        "plan",
+        "--preset",
+        "small-ramp",
+        "--output",
+        plan_path.to_str().unwrap(),
+    ]);
+    assert!(
+        plan_out.status.success(),
+        "plan failed: {}",
+        String::from_utf8_lossy(&plan_out.stderr)
+    );
+
+    // Simulate along planned mission -> CSV output.
+    let csv_out = run_cli(&[
+        "simulate-energy",
+        "--preset",
+        "small-ramp",
+        "--plan",
+        plan_path.to_str().unwrap(),
+        "--format",
+        "csv",
+    ]);
+    assert!(
+        csv_out.status.success(),
+        "simulate-energy csv failed: {}",
+        String::from_utf8_lossy(&csv_out.stderr)
+    );
+    let csv_text = String::from_utf8(csv_out.stdout).unwrap();
+    let mut lines = csv_text.lines();
+    assert_eq!(
+        lines.next(),
+        Some("sortie_index,segment_index,segment_kind,cumulative_distance_m,cumulative_time_s,power_w,segment_energy_wh,cumulative_energy_wh,soc_pct,long_slope_pct,cross_slope_pct")
+    );
+    assert!(lines.count() >= 3, "expected multiple CSV energy samples");
+
+    // Simulate along a 3-segment polyline (uphill 10%, flat 0%, downhill -10%) -> JSON output.
+    let poly_path = dir.join("poly.json");
+    let poly_json = serde_json::json!({
+        "waypoints": [
+            [0.0, 0.0, 0.0],
+            [100.0, 0.0, 10.0],
+            [200.0, 0.0, 10.0],
+            [300.0, 0.0, 0.0]
+        ],
+        "speed_m_s": 1.2,
+        "cross_slope_pct": 0.0
+    });
+    fs::write(&poly_path, serde_json::to_string(&poly_json).unwrap()).unwrap();
+
+    let json_out = run_cli(&[
+        "simulate-energy",
+        "--polyline",
+        poly_path.to_str().unwrap(),
+        "--format",
+        "json",
+    ]);
+    assert!(
+        json_out.status.success(),
+        "simulate-energy polyline failed: {}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let summary: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    let samples = summary["samples"].as_array().unwrap();
+    assert_eq!(samples.len(), 3);
+    let e_up = samples[0]["segment_energy_wh"].as_f64().unwrap();
+    let e_flat = samples[1]["segment_energy_wh"].as_f64().unwrap();
+    let e_down = samples[2]["segment_energy_wh"].as_f64().unwrap();
+    assert!(e_up > e_flat && e_flat > e_down && e_down > 0.0);
+
+    // Steep polyline exceeding slope limit fails with exit code 1.
+    let steep_path = dir.join("steep.json");
+    fs::write(&steep_path, "[[0.0, 0.0, 0.0], [10.0, 0.0, 8.0]]").unwrap();
+    let steep_out = run_cli(&["simulate-energy", "--polyline", steep_path.to_str().unwrap()]);
+    assert_eq!(steep_out.status.code(), Some(1));
+}
+
+#[test]
+fn export_geojson_contains_required_features_and_properties() {
+    let geo_out = run_cli(&["export-geojson", "--preset", "small-ramp"]);
+    assert!(
+        geo_out.status.success(),
+        "export-geojson failed: {}",
+        String::from_utf8_lossy(&geo_out.stderr)
+    );
+
+    let fc: Value = serde_json::from_slice(&geo_out.stdout).expect("valid GeoJSON");
+    assert_eq!(fc["type"], "FeatureCollection");
+    let features = fc["features"].as_array().expect("features array");
+
+    let mut has_dock = false;
+    let mut has_headland = false;
+    let mut has_row_scan = false;
+    let mut has_headland_turn = false;
+    let mut has_transit = false;
+
+    for feat in features {
+        assert_eq!(feat["type"], "Feature");
+        let props = feat["properties"].as_object().expect("properties object");
+        for key in ["sortie_index", "segment_kind", "energy_wh", "soc_pct", "slope_pct"] {
+            assert!(props.contains_key(key), "missing property '{key}'");
+        }
+        let geom_type = feat["geometry"]["type"].as_str().unwrap();
+        match props["segment_kind"].as_str().unwrap() {
+            "Dock" => {
+                assert_eq!(geom_type, "Point");
+                has_dock = true;
+            }
+            "HeadlandBoundary" => {
+                assert_eq!(geom_type, "Polygon");
+                let ring = feat["geometry"]["coordinates"][0].as_array().unwrap();
+                assert!(ring.len() >= 4);
+                assert_eq!(ring.first(), ring.last(), "polygon ring must be closed");
+                has_headland = true;
+            }
+            "RowScan" => {
+                assert_eq!(geom_type, "LineString");
+                has_row_scan = true;
+            }
+            "HeadlandTurn" => {
+                assert_eq!(geom_type, "LineString");
+                has_headland_turn = true;
+            }
+            "TransitFromDock" | "TransitToDock" => {
+                assert_eq!(geom_type, "LineString");
+                has_transit = true;
+            }
+            other => panic!("unexpected segment_kind '{other}'"),
+        }
+    }
+
+    assert!(has_dock, "missing dock Point feature");
+    assert!(has_headland, "missing headland Polygon feature");
+    assert!(has_row_scan, "missing RowScan LineString features");
+    assert!(has_headland_turn, "missing HeadlandTurn LineString features");
+    assert!(has_transit, "missing dock transit LineString features");
+}
+
+#[test]
+fn bench_synthetic_field_meets_optimization_and_validation_gates() {
+    let out = run_cli(&[
+        "bench",
+        "--warmup",
+        "0",
+        "--rounds",
+        "1",
+        "--format",
+        "json",
+        "--check-gates",
+    ]);
+    assert!(
+        out.status.success(),
+        "bench --check-gates failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let report: Value = serde_json::from_slice(&out.stdout).expect("valid bench JSON");
+    assert_eq!(report["row_count"], 100);
+    assert_eq!(report["validation_ok"], Value::Bool(true));
+    assert!(report["energy_reduction_pct"].as_f64().unwrap() >= 12.0);
+    assert!(report["headland_distance_reduction_pct"].as_f64().unwrap() >= 20.0);
+    assert_eq!(report["gates"]["all_passed"], Value::Bool(true));
+}
+
+#[test]
+fn unknown_subcommand_exits_with_usage_code() {
+    let out = run_cli(&["does-not-exist"]);
+    assert_eq!(out.status.code(), Some(2));
+}

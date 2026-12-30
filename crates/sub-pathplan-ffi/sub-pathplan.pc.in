@@ -1,0 +1,12 @@
+prefix=@PREFIX@
+exec_prefix=${prefix}
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: sub-pathplan
+Description: SubPathPlan C99 slope-energy and battery-aware field coverage path planner
+URL: https://git.exil.es/algo/SubPathPlan
+Version: @VERSION@
+Libs: -L${libdir} -lsub_pathplan
+Libs.private: -lpthread -ldl -lm
+Cflags: -I${includedir}

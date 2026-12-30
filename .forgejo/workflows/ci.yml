@@ -1,0 +1,120 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: subpathplan-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: linux-amd64
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check core (no_std, serde, bare-metal, wasm32)
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          cargo check --locked -p sub-pathplan-core
+          cargo check --locked -p sub-pathplan-core --features serde
+          targets="$(rustup target list --installed 2>/dev/null || true)"
+          if printf '%s\n' "$targets" | grep -Fx 'x86_64-unknown-none' >/dev/null; then
+            cargo check --locked -p sub-pathplan-core --target x86_64-unknown-none
+          fi
+          if printf '%s\n' "$targets" | grep -Fx 'wasm32-unknown-unknown' >/dev/null; then
+            cargo check --locked -p sub-pathplan-core --target wasm32-unknown-unknown
+            cargo check --locked -p sub-pathplan-wasm --target wasm32-unknown-unknown
+            cargo clippy --locked -p sub-pathplan-wasm --target wasm32-unknown-unknown -- -D warnings
+          fi
+      - name: Clippy
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Test workspace
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          cargo test --locked --workspace --no-fail-fast
+      - name: Build release CLI and FFI artifacts
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          cargo build --locked --release -p sub-pathplan-cli --bin sub-pathplan
+          cargo build --locked --release -p sub-pathplan-ffi
+      - name: Release CLI smoke and benchmark gates
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          target_dir="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+          cli="${target_dir}/release/sub-pathplan"
+          work="${RUNNER_TEMP:-/tmp}/subpathplan-ci-cli"
+          rm -rf "${work}"
+          mkdir -p "${work}"
+          "${cli}" plan --preset synthetic-12ha -o "${work}/plan.json"
+          "${cli}" validate --preset synthetic-12ha --plan "${work}/plan.json"
+          "${cli}" simulate-energy --preset synthetic-12ha --plan "${work}/plan.json" --format csv -o "${work}/energy.csv"
+          "${cli}" export-geojson --preset synthetic-12ha --plan "${work}/plan.json" -o "${work}/mission.geojson"
+          "${cli}" bench --check-gates
+          test -s "${work}/plan.json"
+          test -s "${work}/energy.csv"
+          test -s "${work}/mission.geojson"
+          rm -rf "${work}"
+      - name: C99 FFI dynamic link smoke test
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          target_dir="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+          bin_dir="${target_dir}/release"
+          ver="$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }' Cargo.toml)"
+          major="${ver%%.*}"
+          soname="$(readelf -d "${bin_dir}/libsub_pathplan.so" | awk '/\(SONAME\)/ { gsub(/^\[|\]$/, "", $NF); print $NF; exit }')"
+          if [[ "${soname}" != "libsub_pathplan.so.${major}" ]]; then
+            echo "error: SONAME mismatch: got '${soname}', expected 'libsub_pathplan.so.${major}'" >&2
+            exit 1
+          fi
+          smoke_dir="${RUNNER_TEMP:-/tmp}/subpathplan-ci-c-smoke"
+          rm -rf "${smoke_dir}"
+          mkdir -p "${smoke_dir}/lib"
+          cp "${bin_dir}/libsub_pathplan.so" "${smoke_dir}/lib/libsub_pathplan.so.${ver}"
+          ln -s "libsub_pathplan.so.${ver}" "${smoke_dir}/lib/libsub_pathplan.so.${major}"
+          ln -s "libsub_pathplan.so.${major}" "${smoke_dir}/lib/libsub_pathplan.so"
+          cc -std=c99 -Wall -Wextra -Werror -pedantic \
+            packaging/smoke_c_ffi.c \
+            -Icrates/sub-pathplan-ffi/include \
+            -L"${smoke_dir}/lib" \
+            -Wl,-rpath,"${smoke_dir}/lib" \
+            -lsub_pathplan \
+            -o "${smoke_dir}/smoke_c_ffi"
+          "${smoke_dir}/smoke_c_ffi"
+          rm -rf "${smoke_dir}"
+      - name: Build and verify Debian packages
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          target_dir="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+          ver="$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }' Cargo.toml)"
+          arch="$(dpkg-architecture -qDEB_HOST_ARCH 2>/dev/null || dpkg --print-architecture)"
+          dist="${RUNNER_TEMP:-/tmp}/subpathplan-ci-dist"
+          rm -rf "${dist}"
+          mkdir -p "${dist}"
+          packaging/build-debs.sh \
+            --out-dir "${dist}" \
+            --bin-dir "${target_dir}/release" \
+            --version "${ver}" \
+            --arch "${arch}"
+          for f in \
+            "sub-pathplan_${ver}-1_${arch}.deb" \
+            "libsubpathplan0_${ver}-1_${arch}.deb" \
+            "libsubpathplan-dev_${ver}-1_${arch}.deb"; do
+            test -f "${dist}/${f}"
+            dpkg-deb -I "${dist}/${f}"
+            dpkg-deb -c "${dist}/${f}"
+          done
+          (cd "${dist}" && sha256sum -c SHA256SUMS)
+          rm -rf "${dist}"

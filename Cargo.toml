@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sub-pathplan-core",
+    "crates/sub-pathplan-cli",
+    "crates/sub-pathplan-ffi",
+    "crates/sub-pathplan-wasm",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+license = "MIT"
+repository = "https://git.exil.es/algo/SubPathPlan"
+authors = ["Sub-Net e.U. <info@sub-net.at>", "SubPathPlan contributors"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

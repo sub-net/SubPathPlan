@@ -1,0 +1,24 @@
+[package]
+name = "sub-pathplan-core"
+description = "SubPathPlan: no_std + alloc slope-energy and battery-aware field-robotics coverage and headland-turn path planner"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["robotics", "path-planning", "coverage", "no-std", "dubins"]
+categories = ["algorithms", "science::robotics", "no-std"]
+
+[lib]
+path = "src/lib.rs"
+crate-type = ["lib"]
+
+[features]
+default = []
+serde = ["dep:serde"]
+
+[dependencies]
+libm = "0.2"
+serde = { version = "1", default-features = false, features = ["alloc", "derive"], optional = true }

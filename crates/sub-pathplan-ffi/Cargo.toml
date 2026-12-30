@@ -1,0 +1,20 @@
+[package]
+name = "sub-pathplan-ffi"
+description = "C99 FFI bindings (cdylib + staticlib + rlib) for SubPathPlan"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["robotics", "path-planning", "coverage", "ffi", "c99"]
+categories = ["algorithms", "science::robotics", "api-bindings"]
+
+[lib]
+name = "sub_pathplan"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+serde_json = "1"
+sub-pathplan-core = { path = "../sub-pathplan-core", features = ["serde"] }

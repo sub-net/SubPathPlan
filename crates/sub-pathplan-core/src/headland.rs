@@ -1,0 +1,1211 @@
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::f64::consts::{PI, TAU};
+use libm::{acos, atan2, ceil, cos, fabs, hypot, sin, sqrt};
+
+use crate::energy::{evaluate_segment_energy, headland_scrub_energy_wh};
+use crate::geometry::{
+    angle_diff, dist_2d, heading_2d, max_polyline_curvature, polyline_inside_polygon,
+    signed_distance_to_polygon, wrap_angle, wrap_angle_2pi,
+};
+use crate::types::{
+    DemGrid, HeadlandTurn, PlanError, PlannerConfig, Pose2D, RobotProfile, SegmentHazard, TurnKind,
+};
+
+#[derive(Clone, Copy, Debug)]
+enum MotionKind {
+    LeftArc,
+    RightArc,
+    Straight,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MotionSegment {
+    kind: MotionKind,
+    length_m: f64,
+    reverse: bool,
+}
+
+#[inline]
+fn ccw_angle_diff(from: f64, to: f64) -> f64 {
+    wrap_angle_2pi(to - from)
+}
+
+#[inline]
+fn cw_angle_diff(from: f64, to: f64) -> f64 {
+    wrap_angle_2pi(from - to)
+}
+
+#[inline]
+fn left_center(pose: Pose2D, r: f64) -> [f64; 2] {
+    [
+        pose.x_m - r * sin(pose.heading_rad),
+        pose.y_m + r * cos(pose.heading_rad),
+    ]
+}
+
+#[inline]
+fn right_center(pose: Pose2D, r: f64) -> [f64; 2] {
+    [
+        pose.x_m + r * sin(pose.heading_rad),
+        pose.y_m - r * cos(pose.heading_rad),
+    ]
+}
+
+fn advance_pose(pose: Pose2D, seg: MotionSegment, s: f64, r: f64) -> Pose2D {
+    let dir = if seg.reverse { -1.0 } else { 1.0 };
+    match seg.kind {
+        MotionKind::Straight => Pose2D {
+            x_m: pose.x_m + dir * s * cos(pose.heading_rad),
+            y_m: pose.y_m + dir * s * sin(pose.heading_rad),
+            heading_rad: pose.heading_rad,
+        },
+        MotionKind::LeftArc => {
+            let c = left_center(pose, r);
+            let th = pose.heading_rad + dir * (s / r);
+            Pose2D {
+                x_m: c[0] + r * sin(th),
+                y_m: c[1] - r * cos(th),
+                heading_rad: wrap_angle(th),
+            }
+        }
+        MotionKind::RightArc => {
+            let c = right_center(pose, r);
+            let th = pose.heading_rad - dir * (s / r);
+            Pose2D {
+                x_m: c[0] - r * sin(th),
+                y_m: c[1] + r * cos(th),
+                heading_rad: wrap_angle(th),
+            }
+        }
+    }
+}
+
+fn integrate_end_pose(start: Pose2D, segs: &[MotionSegment], r: f64) -> Pose2D {
+    let mut p = start;
+    for &seg in segs {
+        if seg.length_m > 1e-12 {
+            p = advance_pose(p, seg, seg.length_m, r);
+        }
+    }
+    p
+}
+
+fn candidate_matches_goal(start: Pose2D, goal: Pose2D, segs: &[MotionSegment], r: f64) -> bool {
+    let end = integrate_end_pose(start, segs, r);
+    let pos_err = hypot(end.x_m - goal.x_m, end.y_m - goal.y_m);
+    let ang_err = fabs(angle_diff(end.heading_rad, goal.heading_rad));
+    pos_err <= 1e-3 && ang_err <= 1e-3
+}
+
+/// Samples a sequence of motion segments into 3D waypoints and per-edge reverse flags.
+///
+/// Uses a tight initial/final micro-step on boundary arcs so even the first and last discrete chords
+/// match the exact analytical entry/exit tangents within `< 0.005 rad`.
+fn sample_motion_segments(
+    start: Pose2D,
+    exit_z_m: f64,
+    entry_z_m: f64,
+    segs: &[MotionSegment],
+    r: f64,
+    step_m: f64,
+    dem: Option<&DemGrid>,
+) -> (Vec<[f64; 3]>, Vec<bool>) {
+    let total_len: f64 = segs.iter().map(|s| s.length_m).sum();
+    let mut pts_2d: Vec<[f64; 2]> = Vec::new();
+    let mut cum_s: Vec<f64> = Vec::new();
+    let mut edge_rev: Vec<bool> = Vec::new();
+
+    pts_2d.push([start.x_m, start.y_m]);
+    cum_s.push(0.0);
+
+    let mut cur_pose = start;
+    let mut s_acc = 0.0;
+    let active_indices: Vec<usize> = segs
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.length_m > 1e-7)
+        .map(|(i, _)| i)
+        .collect();
+    let first_active = active_indices.first().copied();
+    let last_active = active_indices.last().copied();
+
+    for (seg_idx, &seg) in segs.iter().enumerate() {
+        if seg.length_m <= 1e-7 {
+            continue;
+        }
+        let max_step = match seg.kind {
+            MotionKind::Straight => step_m.clamp(0.1, 2.0),
+            MotionKind::LeftArc | MotionKind::RightArc => step_m.clamp(0.1, 1.0).min(0.15 * r),
+        };
+        let mut s_values: Vec<f64> = Vec::new();
+        let is_curve = !matches!(seg.kind, MotionKind::Straight);
+        let micro_s = if is_curve {
+            (0.008 * r).min(0.25 * seg.length_m).max(1e-4)
+        } else {
+            0.0
+        };
+        let need_start_micro = is_curve && Some(seg_idx) == first_active && micro_s < seg.length_m;
+        let need_end_micro = is_curve && Some(seg_idx) == last_active && micro_s < seg.length_m;
+
+        let interior_start = if need_start_micro {
+            s_values.push(micro_s);
+            micro_s
+        } else {
+            0.0
+        };
+        let interior_end = if need_end_micro && seg.length_m - micro_s > interior_start + 1e-6 {
+            seg.length_m - micro_s
+        } else {
+            seg.length_m
+        };
+        let span = interior_end - interior_start;
+        if span > 1e-7 {
+            let n = (ceil(span / max_step) as usize).max(1);
+            for k in 1..=n {
+                let s = interior_start + span * (k as f64) / (n as f64);
+                s_values.push(s);
+            }
+        }
+        if need_end_micro && (s_values.last().copied().unwrap_or(0.0) < seg.length_m - 1e-7) {
+            s_values.push(seg.length_m);
+        }
+        if s_values.is_empty() {
+            s_values.push(seg.length_m);
+        }
+
+        for s in s_values {
+            let p = advance_pose(cur_pose, seg, s, r);
+            if dist_2d(*pts_2d.last().unwrap(), [p.x_m, p.y_m]) > 1e-7 {
+                pts_2d.push([p.x_m, p.y_m]);
+                cum_s.push(s_acc + s);
+                edge_rev.push(seg.reverse);
+            }
+        }
+        cur_pose = advance_pose(cur_pose, seg, seg.length_m, r);
+        s_acc += seg.length_m;
+    }
+
+    let n = pts_2d.len();
+    let mut waypoints = Vec::with_capacity(n);
+    for i in 0..n {
+        let z = if i == 0 {
+            exit_z_m
+        } else if i + 1 == n {
+            entry_z_m
+        } else if let Some(grid) = dem {
+            grid.sample_elevation(pts_2d[i][0], pts_2d[i][1])
+        } else if total_len > 1e-9 {
+            let frac = (cum_s[i] / total_len).clamp(0.0, 1.0);
+            exit_z_m + frac * (entry_z_m - exit_z_m)
+        } else {
+            exit_z_m
+        };
+        waypoints.push([pts_2d[i][0], pts_2d[i][1], z]);
+    }
+    (waypoints, edge_rev)
+}
+
+fn generate_dubins_csc(start: Pose2D, goal: Pose2D, r: f64) -> Vec<(TurnKind, [MotionSegment; 3])> {
+    let mut out = Vec::new();
+    let dx = goal.x_m - start.x_m;
+    let dy = goal.y_m - start.y_m;
+    let dist = hypot(dx, dy);
+    let d = dist / r;
+    let phi = if dist > 1e-12 {
+        atan2(dy, dx)
+    } else {
+        start.heading_rad
+    };
+    let alpha = wrap_angle_2pi(start.heading_rad - phi);
+    let beta = wrap_angle_2pi(goal.heading_rad - phi);
+    let sa = sin(alpha);
+    let sb = sin(beta);
+    let ca = cos(alpha);
+    let cb = cos(beta);
+    let cab = cos(alpha - beta);
+
+    // LSL
+    let tmp = 2.0 + d * d - 2.0 * cab + 2.0 * d * (sa - sb);
+    if tmp >= 0.0 {
+        let p = sqrt(tmp);
+        let theta = atan2(cb - ca, d + sa - sb);
+        let t = wrap_angle_2pi(-alpha + theta);
+        let q = wrap_angle_2pi(beta - theta);
+        let segs = [
+            MotionSegment {
+                kind: MotionKind::LeftArc,
+                length_m: t * r,
+                reverse: false,
+            },
+            MotionSegment {
+                kind: MotionKind::Straight,
+                length_m: p * r,
+                reverse: false,
+            },
+            MotionSegment {
+                kind: MotionKind::LeftArc,
+                length_m: q * r,
+                reverse: false,
+            },
+        ];
+        if candidate_matches_goal(start, goal, &segs, r) {
+            out.push((TurnKind::DubinsLsl, segs));
+        }
+    }
+
+    // RSR
+    let tmp = 2.0 + d * d - 2.0 * cab + 2.0 * d * (sb - sa);
+    if tmp >= 0.0 {
+        let p = sqrt(tmp);
+        let theta = atan2(ca - cb, d - sa + sb);
+        let t = wrap_angle_2pi(alpha - theta);
+        let q = wrap_angle_2pi(-beta + theta);
+        let segs = [
+            MotionSegment {
+                kind: MotionKind::RightArc,
+                length_m: t * r,
+                reverse: false,
+            },
+            MotionSegment {
+                kind: MotionKind::Straight,
+                length_m: p * r,
+                reverse: false,
+            },
+            MotionSegment {
+                kind: MotionKind::RightArc,
+                length_m: q * r,
+                reverse: false,
+            },
+        ];
+        if candidate_matches_goal(start, goal, &segs, r) {
+            out.push((TurnKind::DubinsRsr, segs));
+        }
+    }
+
+    // LSR
+    let tmp = -2.0 + d * d + 2.0 * cab + 2.0 * d * (sa + sb);
+    if tmp >= 0.0 {
+        let p = sqrt(tmp);
+        let theta = atan2(-ca - cb, d + sa + sb) - atan2(-2.0, p);
+        let t = wrap_angle_2pi(-alpha + theta);
+        let q = wrap_angle_2pi(-beta + theta);
+        let segs = [
+            MotionSegment {
+                kind: MotionKind::LeftArc,
+                length_m: t * r,
+                reverse: false,
+            },
+            MotionSegment {
+                kind: MotionKind::Straight,
+                length_m: p * r,
+                reverse: false,
+            },
+            MotionSegment {
+                kind: MotionKind::RightArc,
+                length_m: q * r,
+                reverse: false,
+            },
+        ];
+        if candidate_matches_goal(start, goal, &segs, r) {
+            out.push((TurnKind::DubinsLsr, segs));
+        }
+    }
+
+    // RSL
+    let tmp = -2.0 + d * d + 2.0 * cab - 2.0 * d * (sa + sb);
+    if tmp >= 0.0 {
+        let p = sqrt(tmp);
+        let theta = atan2(ca + cb, d - sa - sb) - atan2(2.0, p);
+        let t = wrap_angle_2pi(alpha - theta);
+        let q = wrap_angle_2pi(beta - theta);
+        let segs = [
+            MotionSegment {
+                kind: MotionKind::RightArc,
+                length_m: t * r,
+                reverse: false,
+            },
+            MotionSegment {
+                kind: MotionKind::Straight,
+                length_m: p * r,
+                reverse: false,
+            },
+            MotionSegment {
+                kind: MotionKind::LeftArc,
+                length_m: q * r,
+                reverse: false,
+            },
+        ];
+        if candidate_matches_goal(start, goal, &segs, r) {
+            out.push((TurnKind::DubinsRsl, segs));
+        }
+    }
+
+    out
+}
+
+fn generate_omega_ccc(start: Pose2D, goal: Pose2D, r: f64) -> Vec<(TurnKind, [MotionSegment; 3])> {
+    let mut out = Vec::new();
+
+    // LRL: C1 = left(start), C3 = left(goal), C2 tangent right circle
+    let c1 = left_center(start, r);
+    let c3 = left_center(goal, r);
+    let vx = c3[0] - c1[0];
+    let vy = c3[1] - c1[1];
+    let dist = hypot(vx, vy);
+    if dist > 1e-6 && dist < 4.0 * r - 1e-6 {
+        let h2 = 4.0 * r * r - 0.25 * dist * dist;
+        if h2 >= 0.0 {
+            let h = sqrt(h2);
+            let ux = vx / dist;
+            let uy = vy / dist;
+            let mx = 0.5 * (c1[0] + c3[0]);
+            let my = 0.5 * (c1[1] + c3[1]);
+            for sign in [-1.0_f64, 1.0_f64] {
+                let c2 = [mx + sign * h * (-uy), my + sign * h * ux];
+                let t1 = [0.5 * (c1[0] + c2[0]), 0.5 * (c1[1] + c2[1])];
+                let t2 = [0.5 * (c2[0] + c3[0]), 0.5 * (c2[1] + c3[1])];
+                let a1 = ccw_angle_diff(
+                    atan2(start.y_m - c1[1], start.x_m - c1[0]),
+                    atan2(t1[1] - c1[1], t1[0] - c1[0]),
+                );
+                let a2 = cw_angle_diff(
+                    atan2(t1[1] - c2[1], t1[0] - c2[0]),
+                    atan2(t2[1] - c2[1], t2[0] - c2[0]),
+                );
+                let a3 = ccw_angle_diff(
+                    atan2(t2[1] - c3[1], t2[0] - c3[0]),
+                    atan2(goal.y_m - c3[1], goal.x_m - c3[0]),
+                );
+                let segs = [
+                    MotionSegment {
+                        kind: MotionKind::LeftArc,
+                        length_m: a1 * r,
+                        reverse: false,
+                    },
+                    MotionSegment {
+                        kind: MotionKind::RightArc,
+                        length_m: a2 * r,
+                        reverse: false,
+                    },
+                    MotionSegment {
+                        kind: MotionKind::LeftArc,
+                        length_m: a3 * r,
+                        reverse: false,
+                    },
+                ];
+                if candidate_matches_goal(start, goal, &segs, r) {
+                    out.push((TurnKind::OmegaBulb, segs));
+                }
+            }
+        }
+    }
+
+    // RLR: C1 = right(start), C3 = right(goal), C2 tangent left circle
+    let c1 = right_center(start, r);
+    let c3 = right_center(goal, r);
+    let vx = c3[0] - c1[0];
+    let vy = c3[1] - c1[1];
+    let dist = hypot(vx, vy);
+    if dist > 1e-6 && dist < 4.0 * r - 1e-6 {
+        let h2 = 4.0 * r * r - 0.25 * dist * dist;
+        if h2 >= 0.0 {
+            let h = sqrt(h2);
+            let ux = vx / dist;
+            let uy = vy / dist;
+            let mx = 0.5 * (c1[0] + c3[0]);
+            let my = 0.5 * (c1[1] + c3[1]);
+            for sign in [-1.0_f64, 1.0_f64] {
+                let c2 = [mx + sign * h * (-uy), my + sign * h * ux];
+                let t1 = [0.5 * (c1[0] + c2[0]), 0.5 * (c1[1] + c2[1])];
+                let t2 = [0.5 * (c2[0] + c3[0]), 0.5 * (c2[1] + c3[1])];
+                let a1 = cw_angle_diff(
+                    atan2(start.y_m - c1[1], start.x_m - c1[0]),
+                    atan2(t1[1] - c1[1], t1[0] - c1[0]),
+                );
+                let a2 = ccw_angle_diff(
+                    atan2(t1[1] - c2[1], t1[0] - c2[0]),
+                    atan2(t2[1] - c2[1], t2[0] - c2[0]),
+                );
+                let a3 = cw_angle_diff(
+                    atan2(t2[1] - c3[1], t2[0] - c3[0]),
+                    atan2(goal.y_m - c3[1], goal.x_m - c3[0]),
+                );
+                let segs = [
+                    MotionSegment {
+                        kind: MotionKind::RightArc,
+                        length_m: a1 * r,
+                        reverse: false,
+                    },
+                    MotionSegment {
+                        kind: MotionKind::LeftArc,
+                        length_m: a2 * r,
+                        reverse: false,
+                    },
+                    MotionSegment {
+                        kind: MotionKind::RightArc,
+                        length_m: a3 * r,
+                        reverse: false,
+                    },
+                ];
+                if candidate_matches_goal(start, goal, &segs, r) {
+                    out.push((TurnKind::OmegaBulb, segs));
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Generates Reeds-Shepp 3-point fishtail K-turn candidates (`C+ | S- | C+`).
+///
+/// Requires a physically drivable straight reverse leg (`len >= 0.75 * R`) for the primary
+/// agricultural K-turn (turn out -> clean straight reverse -> turn in), retaining shorter
+/// reverse-leg solutions only as fallbacks when headland width is tightly constrained.
+fn generate_fishtail_k_turns(
+    start: Pose2D,
+    goal: Pose2D,
+    r: f64,
+) -> Vec<(TurnKind, [MotionSegment; 3])> {
+    let mut primary = Vec::new();
+    let mut fallback = Vec::new();
+    let min_rev_leg = 0.75 * r;
+
+    // R+ | S- | R+
+    {
+        let c1 = right_center(start, r);
+        let c3 = right_center(goal, r);
+        let vx = c3[0] - c1[0];
+        let vy = c3[1] - c1[1];
+        let len = hypot(vx, vy);
+        if len > 1e-6 {
+            let phi = atan2(vy, vx);
+            let psi = wrap_angle(phi + PI);
+            let a1 = cw_angle_diff(start.heading_rad, psi);
+            let a3 = cw_angle_diff(psi, goal.heading_rad);
+            let segs = [
+                MotionSegment {
+                    kind: MotionKind::RightArc,
+                    length_m: a1 * r,
+                    reverse: false,
+                },
+                MotionSegment {
+                    kind: MotionKind::Straight,
+                    length_m: len,
+                    reverse: true,
+                },
+                MotionSegment {
+                    kind: MotionKind::RightArc,
+                    length_m: a3 * r,
+                    reverse: false,
+                },
+            ];
+            if candidate_matches_goal(start, goal, &segs, r) {
+                if len >= min_rev_leg {
+                    primary.push((TurnKind::FishtailKTurn, segs));
+                } else {
+                    fallback.push((TurnKind::FishtailKTurn, segs));
+                }
+            }
+        }
+    }
+
+    // L+ | S- | L+
+    {
+        let c1 = left_center(start, r);
+        let c3 = left_center(goal, r);
+        let vx = c3[0] - c1[0];
+        let vy = c3[1] - c1[1];
+        let len = hypot(vx, vy);
+        if len > 1e-6 {
+            let phi = atan2(vy, vx);
+            let psi = wrap_angle(phi + PI);
+            let a1 = ccw_angle_diff(start.heading_rad, psi);
+            let a3 = ccw_angle_diff(psi, goal.heading_rad);
+            let segs = [
+                MotionSegment {
+                    kind: MotionKind::LeftArc,
+                    length_m: a1 * r,
+                    reverse: false,
+                },
+                MotionSegment {
+                    kind: MotionKind::Straight,
+                    length_m: len,
+                    reverse: true,
+                },
+                MotionSegment {
+                    kind: MotionKind::LeftArc,
+                    length_m: a3 * r,
+                    reverse: false,
+                },
+            ];
+            if candidate_matches_goal(start, goal, &segs, r) {
+                if len >= min_rev_leg {
+                    primary.push((TurnKind::FishtailKTurn, segs));
+                } else {
+                    fallback.push((TurnKind::FishtailKTurn, segs));
+                }
+            }
+        }
+    }
+
+    // R+ | S- | L+ (internal tangent between C1=right(start) and C3=left(goal) when dist >= 2*R)
+    {
+        let c1 = right_center(start, r);
+        let c3 = left_center(goal, r);
+        let vx = c3[0] - c1[0];
+        let vy = c3[1] - c1[1];
+        let dist = hypot(vx, vy);
+        if dist >= 2.0 * r + 1e-6 {
+            let phi = atan2(vy, vx);
+            let beta = acos((2.0 * r / dist).clamp(-1.0, 1.0));
+            let s_len = sqrt((dist * dist - 4.0 * r * r).max(0.0));
+            for psi_cand in [
+                wrap_angle(phi + PI + (PI * 0.5 - beta)),
+                wrap_angle(phi + PI - (PI * 0.5 - beta)),
+            ] {
+                let a1 = cw_angle_diff(start.heading_rad, psi_cand);
+                let a3 = ccw_angle_diff(psi_cand, goal.heading_rad);
+                let segs = [
+                    MotionSegment {
+                        kind: MotionKind::RightArc,
+                        length_m: a1 * r,
+                        reverse: false,
+                    },
+                    MotionSegment {
+                        kind: MotionKind::Straight,
+                        length_m: s_len,
+                        reverse: true,
+                    },
+                    MotionSegment {
+                        kind: MotionKind::LeftArc,
+                        length_m: a3 * r,
+                        reverse: false,
+                    },
+                ];
+                if candidate_matches_goal(start, goal, &segs, r) {
+                    if s_len >= min_rev_leg {
+                        primary.push((TurnKind::FishtailKTurn, segs));
+                    } else {
+                        fallback.push((TurnKind::FishtailKTurn, segs));
+                    }
+                }
+            }
+        }
+    }
+
+    // L+ | S- | R+
+    {
+        let c1 = left_center(start, r);
+        let c3 = right_center(goal, r);
+        let vx = c3[0] - c1[0];
+        let vy = c3[1] - c1[1];
+        let dist = hypot(vx, vy);
+        if dist >= 2.0 * r + 1e-6 {
+            let phi = atan2(vy, vx);
+            let beta = acos((2.0 * r / dist).clamp(-1.0, 1.0));
+            let s_len = sqrt((dist * dist - 4.0 * r * r).max(0.0));
+            for psi_cand in [
+                wrap_angle(phi + PI + (PI * 0.5 - beta)),
+                wrap_angle(phi + PI - (PI * 0.5 - beta)),
+            ] {
+                let a1 = ccw_angle_diff(start.heading_rad, psi_cand);
+                let a3 = cw_angle_diff(psi_cand, goal.heading_rad);
+                let segs = [
+                    MotionSegment {
+                        kind: MotionKind::LeftArc,
+                        length_m: a1 * r,
+                        reverse: false,
+                    },
+                    MotionSegment {
+                        kind: MotionKind::Straight,
+                        length_m: s_len,
+                        reverse: true,
+                    },
+                    MotionSegment {
+                        kind: MotionKind::RightArc,
+                        length_m: a3 * r,
+                        reverse: false,
+                    },
+                ];
+                if candidate_matches_goal(start, goal, &segs, r) {
+                    if s_len >= min_rev_leg {
+                        primary.push((TurnKind::FishtailKTurn, segs));
+                    } else {
+                        fallback.push((TurnKind::FishtailKTurn, segs));
+                    }
+                }
+            }
+        }
+    }
+
+    if !primary.is_empty() {
+        primary
+    } else {
+        fallback
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_turn_candidate(
+    kind: TurnKind,
+    start: Pose2D,
+    exit_z_m: f64,
+    entry_z_m: f64,
+    segs: &[MotionSegment],
+    headland_boundary: &[[f64; 2]],
+    effective_clearance: f64,
+    robot: &RobotProfile,
+    cfg: &PlannerConfig,
+) -> Result<HeadlandTurn, SegmentHazard> {
+    let r = robot.min_turn_radius_m as f64;
+    let step_m = (cfg.arc_sample_step_m as f64).clamp(0.1, 2.0);
+    let (waypoints, edge_rev) =
+        sample_motion_segments(start, exit_z_m, entry_z_m, segs, r, step_m, cfg.dem.as_ref());
+
+    if !polyline_inside_polygon(&waypoints, headland_boundary, effective_clearance) {
+        return Err(SegmentHazard::SlopeExceeded {
+            long_slope_pct: f32::NAN,
+            max_long_slope_pct: robot.max_long_slope_pct,
+            cross_slope_pct: f32::NAN,
+            max_cross_slope_pct: robot.max_cross_slope_pct,
+        });
+    }
+
+    let rev_pen = (cfg.reverse_penalty_factor as f64).max(1.0);
+    let mut total_dist = 0.0;
+    let mut rev_dist = 0.0;
+    let mut total_dur = 0.0;
+    let mut total_wh = 0.0;
+    let mut max_long = 0.0_f64;
+    let mut max_cross = 0.0_f64;
+
+    for (idx, win) in waypoints.windows(2).enumerate() {
+        let p0 = win[0];
+        let p1 = win[1];
+        let is_rev = edge_rev.get(idx).copied().unwrap_or(false);
+        let cross_pct = if let Some(grid) = cfg.dem.as_ref() {
+            let dx = p1[0] - p0[0];
+            let dy = p1[1] - p0[1];
+            if hypot(dx, dy) > 1e-9 {
+                let heading = atan2(dy, dx);
+                let mx = 0.5 * (p0[0] + p1[0]);
+                let my = 0.5 * (p0[1] + p1[1]);
+                let (_, cross) = grid.sample_slopes(mx, my, heading);
+                cross as f32
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        let speed = if is_rev {
+            (robot.headland_speed_m_s as f64 / rev_pen) as f32
+        } else {
+            robot.headland_speed_m_s
+        };
+        let se = evaluate_segment_energy(p0, p1, speed, cross_pct, robot)?;
+        total_dist += se.distance_m;
+        if is_rev {
+            rev_dist += se.distance_m;
+            total_wh += se.energy_wh * rev_pen;
+        } else {
+            total_wh += se.energy_wh;
+        }
+        total_dur += se.duration_s;
+        if fabs(se.long_slope_pct) > max_long {
+            max_long = fabs(se.long_slope_pct);
+        }
+        if fabs(se.cross_slope_pct) > max_cross {
+            max_cross = fabs(se.cross_slope_pct);
+        }
+    }
+
+    let total_angle: f64 = segs
+        .iter()
+        .map(|s| match s.kind {
+            MotionKind::Straight => 0.0,
+            MotionKind::LeftArc | MotionKind::RightArc => s.length_m / r,
+        })
+        .sum();
+    let uses_reverse = rev_dist > 1e-6;
+    let scrub_wh = headland_scrub_energy_wh(total_angle, max_long.max(max_cross), cfg)
+        * if uses_reverse { rev_pen } else { 1.0 };
+    total_wh += scrub_wh;
+    // Extra gear-shift dwell for 3-point fishtail reversals.
+    if uses_reverse {
+        let dwell_s = 3.0 * rev_pen;
+        total_dur += dwell_s;
+        total_wh += (robot.aux_power_w as f64) * dwell_s / 3600.0;
+    }
+
+    let max_curv = max_polyline_curvature(&waypoints, uses_reverse);
+
+    Ok(HeadlandTurn {
+        kind,
+        waypoints,
+        distance_m: total_dist as f32,
+        reverse_distance_m: rev_dist as f32,
+        duration_s: total_dur as f32,
+        energy_wh: total_wh as f32,
+        total_turn_angle_rad: total_angle as f32,
+        max_curvature_inv_m: max_curv as f32,
+        max_long_slope_pct: max_long as f32,
+        max_cross_slope_pct: max_cross as f32,
+        uses_reverse,
+    })
+}
+
+/// Solves a bounded-curvature headland U-turn between an exit pose and an entry pose.
+///
+/// Selects among zero-turn skid-steer (`min_turn_radius_m == 0.0`), smooth forward-only Dubins
+/// (`LSL`/`RSR`/`LSR`/`RSL`), forward-only Omega/Bulb (`LRL`/`RLR`), and Reeds-Shepp 3-point
+/// fishtail K-turns (`C+ | S- | C+`), enforcing headland polygon containment, curvature bounds,
+/// entry/exit tangent matching, and terrain slope/cross-slope safety limits.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_headland_turn(
+    exit_pose: Pose2D,
+    exit_z_m: f64,
+    entry_pose: Pose2D,
+    entry_z_m: f64,
+    headland_boundary: &[[f64; 2]],
+    robot: &RobotProfile,
+    cfg: &PlannerConfig,
+    force_fishtail: bool,
+) -> Result<HeadlandTurn, PlanError> {
+    robot.validate()?;
+    crate::geometry::validate_headland_polygon(headland_boundary)?;
+
+    let d_exit = signed_distance_to_polygon([exit_pose.x_m, exit_pose.y_m], headland_boundary);
+    let d_entry = signed_distance_to_polygon([entry_pose.x_m, entry_pose.y_m], headland_boundary);
+    if d_exit < -1e-6 || d_entry < -1e-6 {
+        return Err(PlanError::InfeasibleHeadlandTurn {
+            from_row_id: 0,
+            to_row_id: 0,
+            reason: String::from("turn endpoints lie outside headland boundary"),
+        });
+    }
+    let req_clearance = (cfg.headland_clearance_m as f64)
+        .max(0.0)
+        .min(d_exit.min(d_entry) * 0.95)
+        .max(0.0);
+
+    let r = robot.min_turn_radius_m as f64;
+    if r <= 1e-9 {
+        return plan_skid_steer_turn(
+            exit_pose,
+            exit_z_m,
+            entry_pose,
+            entry_z_m,
+            headland_boundary,
+            req_clearance,
+            robot,
+            cfg,
+        );
+    }
+
+    let mut best_forward: Option<HeadlandTurn> = None;
+    let mut best_reverse: Option<HeadlandTurn> = None;
+    let mut saw_hazard: Option<SegmentHazard> = None;
+    let max_curv_limit = 1.0 / r + 1e-5;
+    let chord_gap = dist_2d([exit_pose.x_m, exit_pose.y_m], [entry_pose.x_m, entry_pose.y_m]);
+
+    // Staged candidate groups: try cheapest forward-only kinematic family first and skip
+    // slower fallback families once a valid forward turn is found.
+    let mut groups: Vec<Vec<(TurnKind, [MotionSegment; 3])>> = Vec::with_capacity(3);
+    if force_fishtail {
+        groups.push(generate_fishtail_k_turns(exit_pose, entry_pose, r));
+        groups.push(generate_dubins_csc(exit_pose, entry_pose, r));
+    } else if chord_gap >= 2.0 * r - 1e-3 {
+        groups.push(generate_dubins_csc(exit_pose, entry_pose, r));
+        groups.push(generate_omega_ccc(exit_pose, entry_pose, r));
+        groups.push(generate_fishtail_k_turns(exit_pose, entry_pose, r));
+    } else {
+        groups.push(generate_omega_ccc(exit_pose, entry_pose, r));
+        groups.push(generate_dubins_csc(exit_pose, entry_pose, r));
+        groups.push(generate_fishtail_k_turns(exit_pose, entry_pose, r));
+    }
+
+    for group in groups {
+        if group.is_empty() {
+            continue;
+        }
+        for clearance in [req_clearance, 0.0_f64] {
+            for &(kind, ref segs) in &group {
+                let total_ang: f64 = segs
+                    .iter()
+                    .map(|s| match s.kind {
+                        MotionKind::Straight => 0.0,
+                        MotionKind::LeftArc | MotionKind::RightArc => s.length_m / r,
+                    })
+                    .sum();
+                if total_ang > 1.9 * TAU {
+                    continue;
+                }
+                match evaluate_turn_candidate(
+                    kind,
+                    exit_pose,
+                    exit_z_m,
+                    entry_z_m,
+                    segs,
+                    headland_boundary,
+                    clearance,
+                    robot,
+                    cfg,
+                ) {
+                    Ok(turn) => {
+                        if (turn.max_curvature_inv_m as f64) > max_curv_limit {
+                            continue;
+                        }
+                        let slot = if turn.uses_reverse {
+                            &mut best_reverse
+                        } else {
+                            &mut best_forward
+                        };
+                        let better = match slot {
+                            None => true,
+                            Some(cur) => {
+                                let score_new =
+                                    turn.energy_wh as f64 + 0.002 * (turn.distance_m as f64);
+                                let score_cur =
+                                    cur.energy_wh as f64 + 0.002 * (cur.distance_m as f64);
+                                score_new < score_cur
+                            }
+                        };
+                        if better {
+                            *slot = Some(turn);
+                        }
+                    }
+                    Err(h) => {
+                        let SegmentHazard::SlopeExceeded { long_slope_pct, .. } = h;
+                        if !long_slope_pct.is_nan() {
+                            saw_hazard = Some(h);
+                        }
+                    }
+                }
+            }
+            if best_forward.is_some() || best_reverse.is_some() {
+                break;
+            }
+            if clearance <= 0.0 {
+                break;
+            }
+        }
+        if best_forward.is_some() || (force_fishtail && best_reverse.is_some()) {
+            break;
+        }
+    }
+
+    match (best_forward, best_reverse) {
+        (Some(fwd), Some(rev)) => {
+            // Prefer forward-only turns whenever they are reasonably close in energy;
+            // reverse fishtail is only chosen when forward-only is unavailable or vastly costlier.
+            let rev_eff = (rev.energy_wh as f64) * (cfg.reverse_penalty_factor as f64).max(1.0);
+            if (fwd.energy_wh as f64) <= rev_eff * 1.15 {
+                Ok(fwd)
+            } else {
+                Ok(rev)
+            }
+        }
+        (Some(fwd), None) => Ok(fwd),
+        (None, Some(rev)) => Ok(rev),
+        (None, None) => {
+            if let Some(hazard) = saw_hazard {
+                Err(PlanError::HazardDetected {
+                    row_id: None,
+                    segment_index: 0,
+                    hazard,
+                })
+            } else {
+                Err(PlanError::InfeasibleHeadlandTurn {
+                    from_row_id: 0,
+                    to_row_id: 0,
+                    reason: String::from(
+                        "no kinematic turn stays within headland boundary and slope limits",
+                    ),
+                })
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_skid_steer_turn(
+    exit_pose: Pose2D,
+    exit_z_m: f64,
+    entry_pose: Pose2D,
+    entry_z_m: f64,
+    headland_boundary: &[[f64; 2]],
+    effective_clearance: f64,
+    robot: &RobotProfile,
+    cfg: &PlannerConfig,
+) -> Result<HeadlandTurn, PlanError> {
+    let dist = dist_2d([exit_pose.x_m, exit_pose.y_m], [entry_pose.x_m, entry_pose.y_m]);
+    let step_m = (cfg.arc_sample_step_m as f64).clamp(0.1, 2.0);
+    let n = if dist > 1e-6 {
+        (ceil(dist / step_m) as usize).max(1)
+    } else {
+        1
+    };
+
+    let mut waypoints = Vec::with_capacity(n + 1);
+    for k in 0..=n {
+        let t = (k as f64) / (n as f64);
+        let x = exit_pose.x_m + t * (entry_pose.x_m - exit_pose.x_m);
+        let y = exit_pose.y_m + t * (entry_pose.y_m - exit_pose.y_m);
+        let z = if k == 0 {
+            exit_z_m
+        } else if k == n {
+            entry_z_m
+        } else if let Some(grid) = cfg.dem.as_ref() {
+            grid.sample_elevation(x, y)
+        } else {
+            exit_z_m + t * (entry_z_m - exit_z_m)
+        };
+        waypoints.push([x, y, z]);
+    }
+
+    if !polyline_inside_polygon(&waypoints, headland_boundary, effective_clearance)
+        && !polyline_inside_polygon(&waypoints, headland_boundary, 0.0)
+    {
+        return Err(PlanError::InfeasibleHeadlandTurn {
+            from_row_id: 0,
+            to_row_id: 0,
+            reason: String::from("skid-steer transit leaves headland boundary"),
+        });
+    }
+
+    let mut total_dist = 0.0;
+    let mut total_dur = 0.0;
+    let mut total_wh = 0.0;
+    let mut max_long = 0.0_f64;
+    let mut max_cross = 0.0_f64;
+
+    for (idx, win) in waypoints.windows(2).enumerate() {
+        let p0 = win[0];
+        let p1 = win[1];
+        let cross_pct = if let Some(grid) = cfg.dem.as_ref() {
+            let dx = p1[0] - p0[0];
+            let dy = p1[1] - p0[1];
+            if hypot(dx, dy) > 1e-9 {
+                let heading = atan2(dy, dx);
+                let (_, c) = grid.sample_slopes(0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1]), heading);
+                c as f32
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        let se = evaluate_segment_energy(p0, p1, robot.headland_speed_m_s, cross_pct, robot)
+            .map_err(|hazard| PlanError::HazardDetected {
+                row_id: None,
+                segment_index: idx,
+                hazard,
+            })?;
+        total_dist += se.distance_m;
+        total_dur += se.duration_s;
+        total_wh += se.energy_wh;
+        max_long = max_long.max(fabs(se.long_slope_pct));
+        max_cross = max_cross.max(fabs(se.cross_slope_pct));
+    }
+
+    let total_angle = if dist > 1e-6 {
+        let seg_h = heading_2d([exit_pose.x_m, exit_pose.y_m], [entry_pose.x_m, entry_pose.y_m]);
+        fabs(angle_diff(seg_h, exit_pose.heading_rad))
+            + fabs(angle_diff(entry_pose.heading_rad, seg_h))
+    } else {
+        fabs(angle_diff(entry_pose.heading_rad, exit_pose.heading_rad))
+    };
+
+    total_wh += headland_scrub_energy_wh(total_angle, max_long.max(max_cross), cfg);
+    let spin_dur = total_angle / 0.8;
+    total_dur += spin_dur;
+    total_wh += (robot.aux_power_w as f64) * spin_dur / 3600.0;
+
+    Ok(HeadlandTurn {
+        kind: TurnKind::SkidSteer,
+        waypoints,
+        distance_m: total_dist as f32,
+        reverse_distance_m: 0.0,
+        duration_s: total_dur as f32,
+        energy_wh: total_wh as f32,
+        total_turn_angle_rad: total_angle as f32,
+        max_curvature_inv_m: 0.0,
+        max_long_slope_pct: max_long as f32,
+        max_cross_slope_pct: max_cross as f32,
+        uses_reverse: false,
+    })
+}
+
+pub(crate) struct TransitEval {
+    pub(crate) waypoints: Vec<[f64; 3]>,
+    pub(crate) dist: f64,
+    pub(crate) dur: f64,
+    pub(crate) wh: f64,
+    pub(crate) max_long: f64,
+    pub(crate) max_cross: f64,
+}
+
+/// Evaluates a headland transit corridor between `p_from` and `p_to`, routing along outer
+/// headland corridors around the field bounding box when endpoints lie on opposite ends of the field.
+pub(crate) fn plan_headland_transit(
+    p_from: [f64; 3],
+    p_to: [f64; 3],
+    field_bbox: [f64; 4], // [min_x, max_x, min_y, max_y] of crop rows
+    headland_boundary: &[[f64; 2]],
+    robot: &RobotProfile,
+    cfg: &PlannerConfig,
+) -> Result<TransitEval, PlanError> {
+    let [min_x, max_x, min_y, max_y] = field_bbox;
+    let margin = (robot.min_turn_radius_m as f64).max(1.5);
+
+    let mut candidates: Vec<Vec<[f64; 2]>> = Vec::new();
+
+    // Check if the straight line crosses through the interior of the row block.
+    let mid_y = 0.5 * (min_y + max_y);
+    let crosses_field = (p_from[1] < mid_y && p_to[1] > mid_y)
+        || (p_from[1] > mid_y && p_to[1] < mid_y);
+
+    if !crosses_field {
+        candidates.push(vec![[p_from[0], p_from[1]], [p_to[0], p_to[1]]]);
+    } else {
+        // Route around the West or East headland corridor outside the row block.
+        let west_x = min_x - margin;
+        let east_x = max_x + margin;
+        candidates.push(vec![
+            [p_from[0], p_from[1]],
+            [west_x, p_from[1]],
+            [west_x, p_to[1]],
+            [p_to[0], p_to[1]],
+        ]);
+        candidates.push(vec![
+            [p_from[0], p_from[1]],
+            [east_x, p_from[1]],
+            [east_x, p_to[1]],
+            [p_to[0], p_to[1]],
+        ]);
+        // Fallback direct path only if perimeter corridors are outside tight headland polygons.
+        candidates.push(vec![[p_from[0], p_from[1]], [p_to[0], p_to[1]]]);
+    }
+
+    let step_m = (cfg.arc_sample_step_m as f64 * 8.0).clamp(2.0, 6.0);
+    let mut best: Option<TransitEval> = None;
+    let mut saw_hazard: Option<SegmentHazard> = None;
+
+    for (cand_idx, corner_pts) in candidates.iter().enumerate() {
+        // If we already found a non-crossing corridor, don't consider the fallback direct crossing.
+        if crosses_field && cand_idx == 2 && best.is_some() {
+            break;
+        }
+        let sampled = sample_corner_path(corner_pts, p_from[2], p_to[2], step_m, cfg.dem.as_ref());
+        if !polyline_inside_polygon(&sampled, headland_boundary, 0.0) {
+            continue;
+        }
+        match crate::energy::evaluate_polyline(
+            &sampled,
+            robot.headland_speed_m_s,
+            cfg.dem.as_ref(),
+            robot,
+        ) {
+            Ok(ev) => {
+                // Add small corner turn scrub at intermediate corridor bends.
+                let mut bend_ang = 0.0;
+                for w in corner_pts.windows(3) {
+                    if dist_2d(w[0], w[1]) > 1e-6 && dist_2d(w[1], w[2]) > 1e-6 {
+                        let h1 = heading_2d(w[0], w[1]);
+                        let h2 = heading_2d(w[1], w[2]);
+                        bend_ang += fabs(angle_diff(h2, h1));
+                    }
+                }
+                let total_wh =
+                    ev.wh + headland_scrub_energy_wh(bend_ang, ev.max_long.max(ev.max_cross), cfg);
+                let replace = match &best {
+                    None => true,
+                    Some(cur) => total_wh < cur.wh,
+                };
+                if replace {
+                    best = Some(TransitEval {
+                        waypoints: sampled,
+                        dist: ev.dist,
+                        dur: ev.dur,
+                        wh: total_wh,
+                        max_long: ev.max_long,
+                        max_cross: ev.max_cross,
+                    });
+                }
+            }
+            Err((_, hazard)) => {
+                saw_hazard = Some(hazard);
+            }
+        }
+    }
+
+    match best {
+        Some(res) => Ok(res),
+        None => {
+            if let Some(hazard) = saw_hazard {
+                Err(PlanError::HazardDetected {
+                    row_id: None,
+                    segment_index: 0,
+                    hazard,
+                })
+            } else {
+                Err(PlanError::DockTransitInfeasible {
+                    row_id: 0,
+                    reason: String::from("no headland transit stays inside headland boundary"),
+                })
+            }
+        }
+    }
+}
+
+fn sample_corner_path(
+    corners: &[[f64; 2]],
+    z_start: f64,
+    z_end: f64,
+    step_m: f64,
+    dem: Option<&DemGrid>,
+) -> Vec<[f64; 3]> {
+    let mut pts_2d = Vec::new();
+    let mut cum_s = Vec::new();
+    let mut s_acc = 0.0;
+    pts_2d.push(corners[0]);
+    cum_s.push(0.0);
+
+    for win in corners.windows(2) {
+        let a = win[0];
+        let b = win[1];
+        let d = dist_2d(a, b);
+        if d <= 1e-9 {
+            continue;
+        }
+        let n = (ceil(d / step_m) as usize).max(1);
+        for k in 1..=n {
+            let t = (k as f64) / (n as f64);
+            pts_2d.push([a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]);
+            cum_s.push(s_acc + t * d);
+        }
+        s_acc += d;
+    }
+
+    let n = pts_2d.len();
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let z = if i == 0 {
+            z_start
+        } else if i + 1 == n {
+            z_end
+        } else if let Some(grid) = dem {
+            grid.sample_elevation(pts_2d[i][0], pts_2d[i][1])
+        } else if s_acc > 1e-9 {
+            z_start + (cum_s[i] / s_acc) * (z_end - z_start)
+        } else {
+            z_start
+        };
+        out.push([pts_2d[i][0], pts_2d[i][1], z]);
+    }
+    out
+}
