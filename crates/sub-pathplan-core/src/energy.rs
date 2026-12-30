@@ -1,6 +1,6 @@
 use alloc::vec::Vec;
 
-use crate::math::{fabs, fabs_f32, sqrt, sqrt_x4_f32};
+use crate::math::{fabs, fabs_f32, sqrt, sqrt_x4_f32, sqrt_x8_f32};
 use crate::types::{
     DemGrid, EnergySample, MissionPlan, PlannerConfig, RobotProfile, SegmentEnergy, SegmentHazard,
     GRAVITY_M_S2,
@@ -100,6 +100,7 @@ pub fn evaluate_segment_energy(
     })
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct PolylineEval {
     pub(crate) dist: f64,
     pub(crate) dur: f64,
@@ -159,6 +160,156 @@ pub(crate) fn evaluate_polyline_both_dirs(
     let mut max_cross = 0.0_f64;
 
     let mut idx = 0usize;
+    while idx + 8 <= n_edges {
+        let mut dx = [0.0_f32; 8];
+        let mut dy = [0.0_f32; 8];
+        let mut dz = [0.0_f32; 8];
+        let mut mx = [0.0_f32; 8];
+        let mut my = [0.0_f32; 8];
+        let mut horiz2 = [0.0_f32; 8];
+        let mut len2 = [0.0_f32; 8];
+
+        for lane in 0..8 {
+            let p0 = waypoints[idx + lane];
+            let p1 = waypoints[idx + lane + 1];
+            let lx = (p1[0] - p0[0]) as f32;
+            let ly = (p1[1] - p0[1]) as f32;
+            let lz = (p1[2] - p0[2]) as f32;
+            dx[lane] = lx;
+            dy[lane] = ly;
+            dz[lane] = lz;
+            mx[lane] = (0.5 * (p0[0] + p1[0]) - oe) as f32;
+            my[lane] = (0.5 * (p0[1] + p1[1]) - on) as f32;
+            let h2 = lx * lx + ly * ly;
+            horiz2[lane] = h2;
+            len2[lane] = h2 + lz * lz;
+        }
+
+        let ds_horiz = sqrt_x8_f32(horiz2);
+        let ds = sqrt_x8_f32(len2);
+
+        let (gx, gy) = if let Some(grid) = dem {
+            grid.sample_gradient_x8_f32(mx, my)
+        } else {
+            ([0.0; 8], [0.0; 8])
+        };
+
+        let mut any_hazard = false;
+        let mut lane_dist = [0.0_f32; 8];
+        let mut lane_dur = [0.0_f32; 8];
+        let mut lane_fwd_wh = [0.0_f32; 8];
+        let mut lane_rev_wh = [0.0_f32; 8];
+        let mut lane_abs_long = [0.0_f32; 8];
+        let mut lane_abs_cross = [0.0_f32; 8];
+
+        for lane in 0..8 {
+            let s = ds[lane];
+            let sh = ds_horiz[lane];
+            let inv_h = 1.0_f32 / sh;
+            let cross = if has_dem {
+                100.0_f32 * (gx[lane] * (-dy[lane] * inv_h) + gy[lane] * (dx[lane] * inv_h))
+            } else {
+                0.0
+            };
+            let abs_c = fabs_f32(cross);
+            let abs_l = fabs_f32(100.0_f32 * dz[lane] * inv_h);
+            let ok = (sh > 1e-6)
+                & (s > 1e-6)
+                & (abs_l <= max_long_lim)
+                & (abs_c <= max_cross_lim);
+            any_hazard |= !ok;
+
+            let inv_s = 1.0_f32 / s;
+            let roll_term = c_rr * (sh * inv_s);
+            let grade_term = dz[lane] * inv_s;
+            let p_mech_fwd = mg_v * (roll_term + grade_term);
+            let p_mech_rev = mg_v * (roll_term - grade_term);
+            let p_drive_fwd = if p_mech_fwd >= 0.0 {
+                p_mech_fwd * inv_drive
+            } else {
+                p_mech_fwd * regen
+            };
+            let p_drive_rev = if p_mech_rev >= 0.0 {
+                p_mech_rev * inv_drive
+            } else {
+                p_mech_rev * regen
+            };
+            let dur = s * inv_v;
+            let dur_h = dur * inv_3600;
+            lane_dist[lane] = s;
+            lane_dur[lane] = dur;
+            lane_fwd_wh[lane] = (p_drive_fwd + aux).max(0.0) * dur_h;
+            lane_rev_wh[lane] = (p_drive_rev + aux).max(0.0) * dur_h;
+            lane_abs_long[lane] = abs_l;
+            lane_abs_cross[lane] = abs_c;
+        }
+
+        if any_hazard {
+            for lane in 0..8 {
+                let p0 = waypoints[idx + lane];
+                let p1 = waypoints[idx + lane + 1];
+                let cross_pct = if let Some(grid) = dem {
+                    let ldx = p1[0] - p0[0];
+                    let ldy = p1[1] - p0[1];
+                    let sh = sqrt(ldx * ldx + ldy * ldy);
+                    if sh > 1e-9 {
+                        let (dgx, dgy) =
+                            grid.sample_gradient(0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1]));
+                        (100.0 * (dgx * (-ldy / sh) + dgy * (ldx / sh))) as f32
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
+                let fwd_seg = evaluate_segment_energy(p0, p1, speed_m_s, cross_pct, robot)
+                    .map_err(|h| (idx + lane, h))?;
+                let rev_seg = evaluate_segment_energy(p1, p0, speed_m_s, -cross_pct, robot)
+                    .map_err(|h| (idx + lane, h))?;
+                total_dist += fwd_seg.distance_m;
+                total_dur += fwd_seg.duration_s;
+                total_fwd_wh += fwd_seg.energy_wh;
+                total_rev_wh += rev_seg.energy_wh;
+                max_long = max_long.max(fabs(fwd_seg.long_slope_pct));
+                max_cross = max_cross.max(fabs(fwd_seg.cross_slope_pct));
+            }
+            idx += 8;
+            continue;
+        }
+
+        total_dist += (((lane_dist[0] + lane_dist[1]) + (lane_dist[2] + lane_dist[3]))
+            + ((lane_dist[4] + lane_dist[5]) + (lane_dist[6] + lane_dist[7]))) as f64;
+        total_dur += (((lane_dur[0] + lane_dur[1]) + (lane_dur[2] + lane_dur[3]))
+            + ((lane_dur[4] + lane_dur[5]) + (lane_dur[6] + lane_dur[7]))) as f64;
+        total_fwd_wh += (((lane_fwd_wh[0] + lane_fwd_wh[1]) + (lane_fwd_wh[2] + lane_fwd_wh[3]))
+            + ((lane_fwd_wh[4] + lane_fwd_wh[5]) + (lane_fwd_wh[6] + lane_fwd_wh[7])))
+            as f64;
+        total_rev_wh += (((lane_rev_wh[0] + lane_rev_wh[1]) + (lane_rev_wh[2] + lane_rev_wh[3]))
+            + ((lane_rev_wh[4] + lane_rev_wh[5]) + (lane_rev_wh[6] + lane_rev_wh[7])))
+            as f64;
+        max_long = max_long.max(
+            (lane_abs_long[0]
+                .max(lane_abs_long[1])
+                .max(lane_abs_long[2].max(lane_abs_long[3]))
+                .max(
+                    lane_abs_long[4]
+                        .max(lane_abs_long[5])
+                        .max(lane_abs_long[6].max(lane_abs_long[7])),
+                )) as f64,
+        );
+        max_cross = max_cross.max(
+            (lane_abs_cross[0]
+                .max(lane_abs_cross[1])
+                .max(lane_abs_cross[2].max(lane_abs_cross[3]))
+                .max(
+                    lane_abs_cross[4]
+                        .max(lane_abs_cross[5])
+                        .max(lane_abs_cross[6].max(lane_abs_cross[7])),
+                )) as f64,
+        );
+        idx += 8;
+    }
+
     while idx + 4 <= n_edges {
         let mut dx = [0.0_f32; 4];
         let mut dy = [0.0_f32; 4];

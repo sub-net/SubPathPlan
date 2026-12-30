@@ -268,6 +268,69 @@ impl DemGrid {
         z
     }
 
+    /// 8-wide SoA batch elevation-only sampling in relative `f32` coordinates (fills a 256-bit
+    /// `ymm` register under runtime AVX2 for waypoint materialization).
+    #[inline(always)]
+    #[allow(clippy::manual_clamp)] // Branchless max/min vectorizes cleanly without clamp()'s panic check.
+    pub(crate) fn sample_elevation_x8_f32(&self, rel_e: [f32; 8], rel_n: [f32; 8]) -> [f32; 8] {
+        let max_c = (self.cols - 1) as f32;
+        let max_r = (self.rows - 1) as f32;
+        let max_c0 = self.cols - 2;
+        let max_r0 = self.rows - 2;
+        let inv_cell = (1.0 / self.cell_size_m) as f32;
+        let cols = self.cols;
+        let elev = &self.elevations_m;
+
+        let mut fu = [0.0_f32; 8];
+        let mut fv = [0.0_f32; 8];
+        let mut z00 = [0.0_f32; 8];
+        let mut z10 = [0.0_f32; 8];
+        let mut z01 = [0.0_f32; 8];
+        let mut z11 = [0.0_f32; 8];
+
+        for lane in 0..8 {
+            let u = (rel_e[lane] * inv_cell).max(0.0).min(max_c);
+            let v = (rel_n[lane] * inv_cell).max(0.0).min(max_r);
+            let c0 = ((u as u32) as usize).min(max_c0);
+            let r0 = ((v as u32) as usize).min(max_r0);
+            fu[lane] = (u - c0 as f32).max(0.0).min(1.0);
+            fv[lane] = (v - r0 as f32).max(0.0).min(1.0);
+            let idx0 = r0 * cols + c0;
+            let idx1 = idx0 + cols;
+            let lo = &elev[idx0..idx0 + 2];
+            let hi = &elev[idx1..idx1 + 2];
+            z00[lane] = lo[0];
+            z10[lane] = lo[1];
+            z01[lane] = hi[0];
+            z11[lane] = hi[1];
+        }
+
+        let mut z = [0.0_f32; 8];
+        for lane in 0..8 {
+            let a = z00[lane];
+            let b = z10[lane];
+            let c = z01[lane];
+            let d = z11[lane];
+            let u = fu[lane];
+            let v = fv[lane];
+            let z_lo = a + u * (b - a);
+            let z_hi = c + u * (d - c);
+            z[lane] = z_lo + v * (z_hi - z_lo);
+        }
+        z
+    }
+
+    /// 8-wide SoA batch gradient sampling in relative `f32` coordinates.
+    #[inline(always)]
+    pub(crate) fn sample_gradient_x8_f32(
+        &self,
+        rel_e: [f32; 8],
+        rel_n: [f32; 8],
+    ) -> ([f32; 8], [f32; 8]) {
+        let (_, gx, gy) = self.sample_elev_and_grad_x8_f32(rel_e, rel_n);
+        (gx, gy)
+    }
+
     /// 4-wide SoA batch gradient sampling in relative `f32` coordinates.
     #[inline(always)]
     pub(crate) fn sample_gradient_x4_f32(

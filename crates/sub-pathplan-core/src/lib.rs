@@ -18,7 +18,7 @@ pub use batch::plan_missions_batch;
 pub use energy::{evaluate_segment_energy, simulate_mission_energy};
 pub use fixtures::{synthetic_benchmark_field, synthetic_field_with_rows};
 pub use headland::plan_headland_turn;
-pub use planner::{plan_mission, validate_mission};
+pub use planner::{plan_mission, plan_mission_in, validate_mission, PlannerWorkspace};
 pub use types::{
     CrossAisle, DemGrid, EnergySample, HeadlandTurn, MissionInput, MissionPlan, PlanError,
     PlanWarning, PlannedSegment, PlannerConfig, Pose2D, RobotProfile, RoutingStrategy,
@@ -826,6 +826,121 @@ mod tests {
         let plan = plan_mission(&rows, &headland, dock, &robot, &cfg).expect("500-row plan succeeds");
         let report = validate_mission(&rows, &headland, dock, &robot, &cfg, &plan);
         assert!(report.is_valid, "500-row violations: {:?}", report.violations);
+    }
+
+    #[test]
+    fn planner_workspace_reuse_matches_fresh_plan_across_sizes_and_configs() {
+        let f100 = synthetic_benchmark_field();
+        let mut f100_fast = f100.clone();
+        f100_fast.config = f100_fast.config.with_fast_preview();
+        let f40 = synthetic_field_with_rows(40);
+        let mut f40_naive = f40.clone();
+        f40_naive.config.strategy = RoutingStrategy::NaiveSequentialFishtail;
+        let f40_bad = {
+            let mut m = synthetic_field_with_rows(40);
+            m.robot.battery_wh = 10.0; // triggers RowExceedsBattery to verify error state hygiene
+            m
+        };
+
+        let ref_100 = plan_mission(
+            &f100.rows,
+            &f100.headland_boundary,
+            f100.dock_xyz_m,
+            &f100.robot,
+            &f100.config,
+        )
+        .expect("fresh 100-row exact");
+        let ref_fast = plan_mission(
+            &f100_fast.rows,
+            &f100_fast.headland_boundary,
+            f100_fast.dock_xyz_m,
+            &f100_fast.robot,
+            &f100_fast.config,
+        )
+        .expect("fresh 100-row fast");
+        let ref_40 = plan_mission(
+            &f40.rows,
+            &f40.headland_boundary,
+            f40.dock_xyz_m,
+            &f40.robot,
+            &f40.config,
+        )
+        .expect("fresh 40-row");
+        let ref_naive = plan_mission(
+            &f40_naive.rows,
+            &f40_naive.headland_boundary,
+            f40_naive.dock_xyz_m,
+            &f40_naive.robot,
+            &f40_naive.config,
+        )
+        .expect("fresh 40-row naive");
+
+        // Reuse ONE PlannerWorkspace across different sizes, strategies, configs, and an error.
+        let mut ws = PlannerWorkspace::new();
+        let p1 = plan_mission_in(
+            &f100.rows,
+            &f100.headland_boundary,
+            f100.dock_xyz_m,
+            &f100.robot,
+            &f100.config,
+            &mut ws,
+        )
+        .expect("ws 100-row exact #1");
+        assert_eq!(p1, ref_100);
+
+        let err = plan_mission_in(
+            &f40_bad.rows,
+            &f40_bad.headland_boundary,
+            f40_bad.dock_xyz_m,
+            &f40_bad.robot,
+            &f40_bad.config,
+            &mut ws,
+        );
+        assert!(matches!(err, Err(PlanError::RowExceedsBattery { .. })));
+
+        let p2 = plan_mission_in(
+            &f40.rows,
+            &f40.headland_boundary,
+            f40.dock_xyz_m,
+            &f40.robot,
+            &f40.config,
+            &mut ws,
+        )
+        .expect("ws 40-row after error");
+        assert_eq!(p2, ref_40);
+
+        let p3 = plan_mission_in(
+            &f100_fast.rows,
+            &f100_fast.headland_boundary,
+            f100_fast.dock_xyz_m,
+            &f100_fast.robot,
+            &f100_fast.config,
+            &mut ws,
+        )
+        .expect("ws 100-row fast");
+        assert_eq!(p3, ref_fast);
+
+        let p4 = plan_mission_in(
+            &f40_naive.rows,
+            &f40_naive.headland_boundary,
+            f40_naive.dock_xyz_m,
+            &f40_naive.robot,
+            &f40_naive.config,
+            &mut ws,
+        )
+        .expect("ws 40-row naive");
+        assert_eq!(p4, ref_naive);
+
+        let p5 = plan_mission_in(
+            &f100.rows,
+            &f100.headland_boundary,
+            f100.dock_xyz_m,
+            &f100.robot,
+            &f100.config,
+            &mut ws,
+        )
+        .expect("ws 100-row exact #2");
+        assert_eq!(p5, ref_100);
     }
 
     #[cfg(all(feature = "std", feature = "libm"))]
