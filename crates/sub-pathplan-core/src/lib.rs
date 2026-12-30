@@ -1,4 +1,4 @@
-#![no_std]
+#![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 
 extern crate alloc;
@@ -7,6 +7,7 @@ mod energy;
 mod fixtures;
 mod geometry;
 mod headland;
+mod math;
 mod planner;
 mod terrain;
 pub mod types;
@@ -30,10 +31,9 @@ mod tests {
     use alloc::vec;
     use alloc::vec::Vec;
     use core::f64::consts::{FRAC_PI_2, PI};
-    use libm::{atan2, cos, fabs, sin};
-
     use super::*;
     use crate::geometry::{angle_diff, heading_2d, max_polyline_curvature, polyline_inside_polygon};
+    use crate::math::{atan2, cos, fabs, hypot, sin};
 
     /// Deterministic xorshift64* PRNG for reproducible `#![no_std]` randomized scenarios.
     struct Rng(u64);
@@ -179,7 +179,7 @@ mod tests {
 
         // Analytical closed-form check to < 1e-4 Wh.
         let alpha = atan2(10.0, 100.0);
-        let ds_sloped = libm::hypot(100.0, 10.0);
+        let ds_sloped = hypot(100.0, 10.0);
         let dt_sloped = ds_sloped / 1.2;
         let f_roll = 0.08 * 300.0 * GRAVITY_M_S2 * cos(alpha);
         let f_grade = 300.0 * GRAVITY_M_S2 * sin(alpha);
@@ -197,7 +197,7 @@ mod tests {
         // Zero regen MUST never yield negative energy (always >= aux * dt / 3600).
         let steep_down = evaluate_segment_energy([0.0, 0.0, 25.0], [0.0, 100.0, 0.0], 1.2, 0.0, &robot)
             .unwrap();
-        let dt_steep = libm::hypot(100.0, 25.0) / (robot.nominal_speed_m_s as f64);
+        let dt_steep = hypot(100.0, 25.0) / (robot.nominal_speed_m_s as f64);
         assert!(steep_down.energy_wh >= (robot.aux_power_w as f64) * dt_steep / 3600.0 - 1e-9);
         assert!(steep_down.energy_wh > 0.0);
 
@@ -714,5 +714,23 @@ mod tests {
         let plan = plan_mission(&rows, &headland, dock, &robot, &cfg).expect("500-row plan succeeds");
         let report = validate_mission(&rows, &headland, dock, &robot, &cfg, &plan);
         assert!(report.is_valid, "500-row violations: {:?}", report.violations);
+    }
+
+    #[cfg(all(feature = "std", feature = "libm"))]
+    #[test]
+    fn std_and_libm_math_numerical_equivalence() {
+        for &x in &[0.0_f64, 0.25, 1.0, 2.5, 10.75, 144.0] {
+            assert!(fabs(crate::math::sqrt(x) - crate::math::libm_reference_sqrt(x)) < 1e-12);
+        }
+        for &a in &[-2.5_f64, -1.0, -0.3, 0.0, 0.4, 1.2, 3.0] {
+            assert!(fabs(crate::math::sin(a) - libm::sin(a)) < 1e-12);
+            assert!(fabs(crate::math::cos(a) - libm::cos(a)) < 1e-12);
+            assert!(fabs(crate::math::atan2(a, 1.7) - libm::atan2(a, 1.7)) < 1e-12);
+            assert!(fabs(crate::math::ceil(a) - libm::ceil(a)) < 1e-12);
+            assert!(fabs(crate::math::fabs(a) - libm::fabs(a)) < 1e-12);
+        }
+        for &c in &[-1.0_f64, -0.5, 0.0, 0.5, 1.0] {
+            assert!(fabs(crate::math::acos(c) - libm::acos(c)) < 1e-12);
+        }
     }
 }

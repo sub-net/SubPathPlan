@@ -1,7 +1,7 @@
 use alloc::string::String;
 use core::f64::consts::{PI, TAU};
-use libm::{atan2, fabs, sqrt};
 
+use crate::math::{atan2, fabs, sqrt};
 use crate::types::PlanError;
 
 /// Cached fast-path representation for a validated headland polygon.
@@ -63,7 +63,18 @@ impl<'a> HeadlandChecker<'a> {
             let x1 = max_x - c;
             let y0 = min_y + c;
             let y1 = max_y - c;
-            return waypoints
+            let chunks = waypoints.chunks_exact(4);
+            let rem = chunks.remainder();
+            for chunk in chunks {
+                let mut ok = true;
+                for p in chunk {
+                    ok &= p[0] >= x0 && p[0] <= x1 && p[1] >= y0 && p[1] <= y1;
+                }
+                if !ok {
+                    return false;
+                }
+            }
+            return rem
                 .iter()
                 .all(|p| p[0] >= x0 && p[0] <= x1 && p[1] >= y0 && p[1] <= y1);
         }

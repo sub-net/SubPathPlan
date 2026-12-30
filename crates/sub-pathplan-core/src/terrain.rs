@@ -1,6 +1,6 @@
 use alloc::string::String;
-use libm::{cos, sin};
 
+use crate::math::{cos, sin};
 use crate::types::{DemGrid, PlanError};
 
 impl DemGrid {
@@ -102,6 +102,75 @@ impl DemGrid {
         let dz_dx = ((1.0 - fv) * (z10 - z00) + fv * (z11 - z01)) * inv_cell;
         let dz_dy = ((1.0 - fu) * (z01 - z00) + fu * (z11 - z10)) * inv_cell;
         (z, dz_dx, dz_dy)
+    }
+
+    /// 4-wide SoA batch elevation + gradient sampling for LLVM auto-vectorization.
+    #[inline]
+    pub(crate) fn sample_elev_and_grad_x4(
+        &self,
+        east: [f64; 4],
+        north: [f64; 4],
+    ) -> ([f64; 4], [f64; 4], [f64; 4]) {
+        let max_c = (self.cols - 1) as f64;
+        let max_r = (self.rows - 1) as f64;
+        let max_c0 = self.cols - 2;
+        let max_r0 = self.rows - 2;
+        let inv_cell = 1.0 / self.cell_size_m;
+        let oe = self.origin_east_m;
+        let on = self.origin_north_m;
+        let cols = self.cols;
+        let elev = &self.elevations_m;
+
+        let mut fu = [0.0_f64; 4];
+        let mut fv = [0.0_f64; 4];
+        let mut z00 = [0.0_f64; 4];
+        let mut z10 = [0.0_f64; 4];
+        let mut z01 = [0.0_f64; 4];
+        let mut z11 = [0.0_f64; 4];
+
+        for lane in 0..4 {
+            let u = ((east[lane] - oe) * inv_cell).clamp(0.0, max_c);
+            let v = ((north[lane] - on) * inv_cell).clamp(0.0, max_r);
+            let c0 = (u as usize).min(max_c0);
+            let r0 = (v as usize).min(max_r0);
+            fu[lane] = (u - c0 as f64).clamp(0.0, 1.0);
+            fv[lane] = (v - r0 as f64).clamp(0.0, 1.0);
+            let idx0 = r0 * cols + c0;
+            let idx1 = idx0 + cols;
+            z00[lane] = elev[idx0] as f64;
+            z10[lane] = elev[idx0 + 1] as f64;
+            z01[lane] = elev[idx1] as f64;
+            z11[lane] = elev[idx1 + 1] as f64;
+        }
+
+        let mut z = [0.0_f64; 4];
+        let mut gx = [0.0_f64; 4];
+        let mut gy = [0.0_f64; 4];
+        for lane in 0..4 {
+            let a = z00[lane];
+            let b = z10[lane];
+            let c = z01[lane];
+            let d = z11[lane];
+            let u = fu[lane];
+            let v = fv[lane];
+            let z_lo = a + u * (b - a);
+            let z_hi = c + u * (d - c);
+            z[lane] = z_lo + v * (z_hi - z_lo);
+            gx[lane] = ((1.0 - v) * (b - a) + v * (d - c)) * inv_cell;
+            gy[lane] = ((1.0 - u) * (c - a) + u * (d - b)) * inv_cell;
+        }
+        (z, gx, gy)
+    }
+
+    /// 4-wide SoA batch gradient sampling at 4 query points.
+    #[inline]
+    pub(crate) fn sample_gradient_x4(
+        &self,
+        east: [f64; 4],
+        north: [f64; 4],
+    ) -> ([f64; 4], [f64; 4]) {
+        let (_, gx, gy) = self.sample_elev_and_grad_x4(east, north);
+        (gx, gy)
     }
 
     /// Projects the local terrain gradient onto `heading_rad` (`atan2(dy, dx)`) and its left normal,

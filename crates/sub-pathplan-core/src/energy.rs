@@ -1,6 +1,6 @@
 use alloc::vec::Vec;
-use libm::{fabs, sqrt};
 
+use crate::math::{fabs, sqrt, sqrt_x4};
 use crate::types::{
     DemGrid, EnergySample, MissionPlan, PlannerConfig, RobotProfile, SegmentEnergy, SegmentHazard,
     GRAVITY_M_S2,
@@ -108,29 +108,171 @@ pub(crate) struct PolylineEval {
     pub(crate) max_cross: f64,
 }
 
-/// Evaluates a directed 3D polyline.
+/// Evaluates a directed 3D polyline using 4-wide SoA branchless chunks so LLVM auto-vectorizes
+/// distance, DEM gradient projection, and terramechanics power across lanes without `unsafe`.
 pub(crate) fn evaluate_polyline(
     waypoints: &[[f64; 3]],
     speed_m_s: f32,
     dem: Option<&DemGrid>,
     robot: &RobotProfile,
 ) -> Result<PolylineEval, (usize, SegmentHazard)> {
+    let n_edges = waypoints.len().saturating_sub(1);
+    if n_edges == 0 {
+        return Ok(PolylineEval {
+            dist: 0.0,
+            dur: 0.0,
+            wh: 0.0,
+            max_long: 0.0,
+            max_cross: 0.0,
+        });
+    }
+
+    let mass = robot.mass_kg as f64;
+    let c_rr = robot.rolling_coeff as f64;
+    let v = (speed_m_s as f64).max(1e-6);
+    let inv_v = 1.0 / v;
+    let inv_drive = 1.0 / (robot.drive_efficiency as f64);
+    let regen = robot.regen_efficiency as f64;
+    let aux = robot.aux_power_w as f64;
+    let mg = mass * GRAVITY_M_S2;
+    let max_long_lim = (robot.max_long_slope_pct as f64) + 1e-6;
+    let max_cross_lim = (robot.max_cross_slope_pct as f64) + 1e-6;
+    let inv_3600 = 1.0 / 3600.0;
+
     let mut total_dist = 0.0;
     let mut total_dur = 0.0;
     let mut total_wh = 0.0;
-    let mut max_long = 0.0;
-    let mut max_cross = 0.0;
+    let mut max_long = 0.0_f64;
+    let mut max_cross = 0.0_f64;
 
-    for (idx, win) in waypoints.windows(2).enumerate() {
-        let p0 = win[0];
-        let p1 = win[1];
+    let mut idx = 0usize;
+    while idx + 4 <= n_edges {
+        let mut dx = [0.0_f64; 4];
+        let mut dy = [0.0_f64; 4];
+        let mut dz = [0.0_f64; 4];
+        let mut mx = [0.0_f64; 4];
+        let mut my = [0.0_f64; 4];
+        let mut horiz2 = [0.0_f64; 4];
+        let mut len2 = [0.0_f64; 4];
+
+        for lane in 0..4 {
+            let p0 = waypoints[idx + lane];
+            let p1 = waypoints[idx + lane + 1];
+            let lx = p1[0] - p0[0];
+            let ly = p1[1] - p0[1];
+            let lz = p1[2] - p0[2];
+            dx[lane] = lx;
+            dy[lane] = ly;
+            dz[lane] = lz;
+            mx[lane] = 0.5 * (p0[0] + p1[0]);
+            my[lane] = 0.5 * (p0[1] + p1[1]);
+            let h2 = lx * lx + ly * ly;
+            horiz2[lane] = h2;
+            len2[lane] = h2 + lz * lz;
+        }
+
+        let ds_horiz = sqrt_x4(horiz2);
+        let ds = sqrt_x4(len2);
+
+        let (gx, gy) = if let Some(grid) = dem {
+            grid.sample_gradient_x4(mx, my)
+        } else {
+            ([0.0; 4], [0.0; 4])
+        };
+
+        let mut any_hazard = false;
+        let mut lane_dist = [0.0_f64; 4];
+        let mut lane_dur = [0.0_f64; 4];
+        let mut lane_wh = [0.0_f64; 4];
+        let mut lane_abs_long = [0.0_f64; 4];
+        let mut lane_abs_cross = [0.0_f64; 4];
+
+        for lane in 0..4 {
+            let s = ds[lane];
+            let sh = ds_horiz[lane];
+            let cross = if sh > 1e-9 && dem.is_some() {
+                let inv_h = 1.0 / sh;
+                100.0 * (gx[lane] * (-dy[lane] * inv_h) + gy[lane] * (dx[lane] * inv_h))
+            } else {
+                0.0
+            };
+            let abs_c = fabs(cross);
+            if s <= 1e-12 {
+                if abs_c > max_cross_lim {
+                    any_hazard = true;
+                }
+                lane_abs_cross[lane] = abs_c;
+                continue;
+            }
+            let long_pct = if sh > 1e-12 {
+                100.0 * dz[lane] / sh
+            } else {
+                f64::INFINITY
+            };
+            let abs_l = fabs(long_pct);
+            if abs_l > max_long_lim || abs_c > max_cross_lim {
+                any_hazard = true;
+            }
+            let inv_s = 1.0 / s;
+            let p_mech = mg * (c_rr * (sh * inv_s) + (dz[lane] * inv_s)) * v;
+            let p_drive = if p_mech >= 0.0 {
+                p_mech * inv_drive
+            } else {
+                p_mech * regen
+            };
+            let p_total = (p_drive + aux).max(0.0);
+            let dur = s * inv_v;
+            lane_dist[lane] = s;
+            lane_dur[lane] = dur;
+            lane_wh[lane] = p_total * dur * inv_3600;
+            lane_abs_long[lane] = abs_l;
+            lane_abs_cross[lane] = abs_c;
+        }
+
+        if any_hazard {
+            // Exact scalar replay to report the first offending segment index and hazard details.
+            for lane in 0..4 {
+                let p0 = waypoints[idx + lane];
+                let p1 = waypoints[idx + lane + 1];
+                let cross_pct = if let Some(grid) = dem {
+                    let sh = ds_horiz[lane];
+                    if sh > 1e-9 {
+                        let (dgx, dgy) = grid.sample_gradient(mx[lane], my[lane]);
+                        (100.0 * (dgx * (-dy[lane] / sh) + dgy * (dx[lane] / sh))) as f32
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
+                evaluate_segment_energy(p0, p1, speed_m_s, cross_pct, robot)
+                    .map_err(|h| (idx + lane, h))?;
+            }
+        }
+
+        total_dist += (lane_dist[0] + lane_dist[1]) + (lane_dist[2] + lane_dist[3]);
+        total_dur += (lane_dur[0] + lane_dur[1]) + (lane_dur[2] + lane_dur[3]);
+        total_wh += (lane_wh[0] + lane_wh[1]) + (lane_wh[2] + lane_wh[3]);
+        max_long = max_long
+            .max(lane_abs_long[0].max(lane_abs_long[1]))
+            .max(lane_abs_long[2].max(lane_abs_long[3]));
+        max_cross = max_cross
+            .max(lane_abs_cross[0].max(lane_abs_cross[1]))
+            .max(lane_abs_cross[2].max(lane_abs_cross[3]));
+        idx += 4;
+    }
+
+    // Scalar tail for remaining 0..3 edges.
+    while idx < n_edges {
+        let p0 = waypoints[idx];
+        let p1 = waypoints[idx + 1];
         let cross_pct = if let Some(grid) = dem {
             let dx = p1[0] - p0[0];
             let dy = p1[1] - p0[1];
             let horiz = sqrt(dx * dx + dy * dy);
             if horiz > 1e-9 {
-                let (dz_dx, dz_dy) = grid.sample_gradient(0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1]));
-                // Left normal to heading `(dx/horiz, dy/horiz)` is `(-dy/horiz, dx/horiz)`.
+                let (dz_dx, dz_dy) =
+                    grid.sample_gradient(0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1]));
                 (100.0 * (dz_dx * (-dy / horiz) + dz_dy * (dx / horiz))) as f32
             } else {
                 0.0
@@ -152,6 +294,7 @@ pub(crate) fn evaluate_polyline(
         if abs_cross > max_cross {
             max_cross = abs_cross;
         }
+        idx += 1;
     }
 
     Ok(PolylineEval {

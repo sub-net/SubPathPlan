@@ -1,7 +1,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
-use libm::sin;
 
+use crate::math::sin;
 use crate::types::{DemGrid, MissionInput, PlannerConfig, RobotProfile, RowPolyline};
 
 /// Generates the deterministic synthetic `12.7 ha` sloped-field benchmark input:

@@ -16,9 +16,11 @@ path = "src/lib.rs"
 crate-type = ["lib"]
 
 [features]
-default = []
+default = ["libm"]
+std = []
+libm = ["dep:libm"]
 serde = ["dep:serde"]
 
 [dependencies]
-libm = "0.2"
+libm = { version = "0.2", optional = true }
 serde = { version = "1", default-features = false, features = ["alloc", "derive"], optional = true }
