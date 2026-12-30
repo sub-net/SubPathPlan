@@ -1,13 +1,15 @@
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::f64::consts::{PI, TAU};
+use core::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use crate::energy::{evaluate_segment_energy, headland_scrub_energy_wh};
 use crate::geometry::{
     angle_diff, dist_2d, heading_2d, max_polyline_curvature, wrap_angle, wrap_angle_2pi,
     HeadlandChecker,
 };
-use crate::math::{acos, atan2, ceil, cos, fabs, sin, sqrt, sqrt_x4};
+use crate::math::{
+    acos, atan2, ceil, cos, fabs, fabs_f32, sin, sqrt, sqrt_f32, sqrt_x4_f32, sqrt_x8_f32,
+};
 use crate::types::{
     DemGrid, HeadlandTurn, PlanError, PlannerConfig, Pose2D, RobotProfile, SegmentHazard, TurnKind,
 };
@@ -164,6 +166,14 @@ fn transit_step_m(cfg: &PlannerConfig) -> f64 {
     }
 }
 
+/// Compact `Copy` kinematic maneuver specification retained during Prins DP so waypoints are
+/// materialized only once for winning sortie turns (zero arena writes during DP).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TurnSpec {
+    segs: [MotionSegment; 3],
+    is_skid_steer: bool,
+}
+
 /// Scalar evaluation of a headland turn without retaining sampled waypoints.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TurnEval {
@@ -183,6 +193,7 @@ pub(crate) struct TurnEval {
 /// cumulative arc length `s`; no DEM calls are performed here so out-of-headland candidates
 /// are rejected before any elevation lookups). Returns `(total_len, end_pose)`.
 #[allow(clippy::too_many_arguments)]
+#[inline(always)]
 fn sample_motion_segments_xy_into(
     start: Pose2D,
     segs: &[MotionSegment],
@@ -218,6 +229,8 @@ fn sample_motion_segments_xy_into(
     }
 
     let mut cur_pose = start;
+    let mut cur_c = cos(start.heading_rad);
+    let mut cur_s = sin(start.heading_rad);
     let mut s_acc = 0.0;
     let inv_r = 1.0 / r;
 
@@ -241,8 +254,8 @@ fn sample_motion_segments_xy_into(
             continue;
         }
         let dir = if seg.reverse { -1.0 } else { 1.0 };
-        let c0 = cos(cur_pose.heading_rad);
-        let s0 = sin(cur_pose.heading_rad);
+        let c0 = cur_c;
+        let s0 = cur_s;
 
         match seg.kind {
             MotionKind::Straight => {
@@ -342,6 +355,8 @@ fn sample_motion_segments_xy_into(
                     y_m: end_y,
                     heading_rad: wrap_angle(end_th),
                 };
+                cur_c = end_c;
+                cur_s = end_s;
             }
         }
         s_acc += seg.length_m;
@@ -358,20 +373,56 @@ fn fill_waypoint_z(
     dem: Option<&DemGrid>,
 ) {
     let n = waypoints.len();
-    for (i, wp) in waypoints.iter_mut().enumerate() {
-        let s_here = wp[2];
-        wp[2] = if i == 0 {
-            exit_z_m
-        } else if i + 1 == n {
-            entry_z_m
-        } else if let Some(grid) = dem {
-            grid.sample_elevation(wp[0], wp[1])
-        } else if total_len > 1e-9 {
-            let frac = (s_here / total_len).clamp(0.0, 1.0);
-            exit_z_m + frac * (entry_z_m - exit_z_m)
-        } else {
-            exit_z_m
-        };
+    if n == 0 {
+        return;
+    }
+    waypoints[0][2] = exit_z_m;
+    if n == 1 {
+        return;
+    }
+    waypoints[n - 1][2] = entry_z_m;
+    if n <= 2 {
+        return;
+    }
+    if let Some(grid) = dem {
+        let oe = grid.origin_east_m;
+        let on = grid.origin_north_m;
+        let mut i = 1usize;
+        while i + 4 < n {
+            let rx = [
+                (waypoints[i][0] - oe) as f32,
+                (waypoints[i + 1][0] - oe) as f32,
+                (waypoints[i + 2][0] - oe) as f32,
+                (waypoints[i + 3][0] - oe) as f32,
+            ];
+            let ry = [
+                (waypoints[i][1] - on) as f32,
+                (waypoints[i + 1][1] - on) as f32,
+                (waypoints[i + 2][1] - on) as f32,
+                (waypoints[i + 3][1] - on) as f32,
+            ];
+            let zs = grid.sample_elevation_x4_f32(rx, ry);
+            waypoints[i][2] = zs[0] as f64;
+            waypoints[i + 1][2] = zs[1] as f64;
+            waypoints[i + 2][2] = zs[2] as f64;
+            waypoints[i + 3][2] = zs[3] as f64;
+            i += 4;
+        }
+        while i < n - 1 {
+            waypoints[i][2] = grid.sample_elevation(waypoints[i][0], waypoints[i][1]);
+            i += 1;
+        }
+    } else if total_len > 1e-9 {
+        let inv_tl = 1.0 / total_len;
+        let dz = entry_z_m - exit_z_m;
+        for wp in &mut waypoints[1..n - 1] {
+            let frac = (wp[2] * inv_tl).clamp(0.0, 1.0);
+            wp[2] = exit_z_m + frac * dz;
+        }
+    } else {
+        for wp in &mut waypoints[1..n - 1] {
+            wp[2] = exit_z_m;
+        }
     }
 }
 
@@ -790,8 +841,779 @@ fn generate_fishtail_k_turns(start: Pose2D, goal: Pose2D, r: f64, out: &mut Cand
     }
 }
 
-/// Evaluates a forward-only turn polyline in a single fused 4-wide SoA DEM + terramechanics pass.
+/// Mutable accumulator state for the register-streaming 8-wide relative-`f32` turn evaluator.
+struct StreamTurnState {
+    prev_x: f32,
+    prev_y: f32,
+    prev_z: f32,
+    prev_gx: f32,
+    prev_gy: f32,
+    total_dist: f64,
+    total_dur: f64,
+    total_wh: f64,
+    max_long: f32,
+    max_cross: f32,
+}
+
+/// Constant parameters hoisted once per turn for `flush_turn_chunk_8` / `flush_turn_chunk_4`.
+#[derive(Clone, Copy)]
+struct StreamTurnCtx {
+    rx0: f32,
+    rx1: f32,
+    ry0: f32,
+    ry1: f32,
+    c_rr: f32,
+    inv_v: f32,
+    inv_drive: f32,
+    regen: f32,
+    aux: f32,
+    mg_v: f32,
+    max_long_lim: f32,
+    max_cross_lim: f32,
+    inv_3600: f32,
+    inv_tl: f32,
+    ez0: f32,
+    ez1: f32,
+    dz_tot: f32,
+    max_long_pct: f32,
+    max_cross_pct: f32,
+}
+
+/// Always-inlined 8-wide relative-`f32` chunk evaluator (single 256-bit `ymm` vector under
+/// runtime AVX2 dispatch, two pipelined 128-bit `xmm` vectors under baseline SSE2).
+#[inline(always)]
+fn flush_turn_chunk_8(
+    bx: [f32; 8],
+    by: [f32; 8],
+    bs: [f32; 8],
+    is_final_last: bool,
+    ctx: &StreamTurnCtx,
+    dem: Option<&DemGrid>,
+    st: &mut StreamTurnState,
+) -> Result<(), SegmentHazard> {
+    let mut inside = true;
+    for l in 0..8 {
+        inside &= bx[l] >= ctx.rx0 && bx[l] <= ctx.rx1 && by[l] >= ctx.ry0 && by[l] <= ctx.ry1;
+    }
+    if !inside {
+        return Err(SegmentHazard::SlopeExceeded {
+            long_slope_pct: f32::NAN,
+            max_long_slope_pct: ctx.max_long_pct,
+            cross_slope_pct: f32::NAN,
+            max_cross_slope_pct: ctx.max_cross_pct,
+        });
+    }
+
+    let has_dem = dem.is_some();
+    let (mut zs, gxs, gys) = if let Some(grid) = dem {
+        grid.sample_elev_and_grad_x8_f32(bx, by)
+    } else {
+        let mut lz = [ctx.ez0; 8];
+        if ctx.inv_tl > 0.0 {
+            for l in 0..8 {
+                lz[l] = ctx.ez0 + (bs[l] * ctx.inv_tl).clamp(0.0, 1.0) * ctx.dz_tot;
+            }
+        }
+        (lz, [0.0; 8], [0.0; 8])
+    };
+    if is_final_last {
+        zs[7] = ctx.ez1;
+    }
+
+    let px = [st.prev_x, bx[0], bx[1], bx[2], bx[3], bx[4], bx[5], bx[6]];
+    let py = [st.prev_y, by[0], by[1], by[2], by[3], by[4], by[5], by[6]];
+    let pz = [st.prev_z, zs[0], zs[1], zs[2], zs[3], zs[4], zs[5], zs[6]];
+    let pgx = [
+        st.prev_gx, gxs[0], gxs[1], gxs[2], gxs[3], gxs[4], gxs[5], gxs[6],
+    ];
+    let pgy = [
+        st.prev_gy, gys[0], gys[1], gys[2], gys[3], gys[4], gys[5], gys[6],
+    ];
+
+    let mut dxs = [0.0_f32; 8];
+    let mut dys = [0.0_f32; 8];
+    let mut dzs = [0.0_f32; 8];
+    let mut horiz2 = [0.0_f32; 8];
+    let mut len2 = [0.0_f32; 8];
+    for l in 0..8 {
+        let dx = bx[l] - px[l];
+        let dy = by[l] - py[l];
+        let dz = zs[l] - pz[l];
+        dxs[l] = dx;
+        dys[l] = dy;
+        dzs[l] = dz;
+        let h2 = dx * dx + dy * dy;
+        horiz2[l] = h2;
+        len2[l] = h2 + dz * dz;
+    }
+    let ds_horiz = sqrt_x8_f32(horiz2);
+    let dss = sqrt_x8_f32(len2);
+
+    let mut flag = false;
+    let mut l_wh = [0.0_f32; 8];
+    let mut l_al = [0.0_f32; 8];
+    let mut l_ac = [0.0_f32; 8];
+    for l in 0..8 {
+        let s = dss[l];
+        let sh = ds_horiz[l];
+        let inv_h = 1.0_f32 / sh;
+        let gx = 0.5_f32 * (pgx[l] + gxs[l]);
+        let gy = 0.5_f32 * (pgy[l] + gys[l]);
+        let cross_pct = if has_dem {
+            100.0_f32 * (gx * (-dys[l] * inv_h) + gy * (dxs[l] * inv_h))
+        } else {
+            0.0
+        };
+        let abs_c = fabs_f32(cross_pct);
+        let abs_l = fabs_f32(100.0_f32 * dzs[l] * inv_h);
+        let ok = (sh > 1e-6)
+            & (s > 1e-6)
+            & (abs_l <= ctx.max_long_lim)
+            & (abs_c <= ctx.max_cross_lim);
+        flag |= !ok;
+        let inv_s = 1.0_f32 / s;
+        let p_mech = ctx.mg_v * (ctx.c_rr * (sh * inv_s) + (dzs[l] * inv_s));
+        let p_drive = if p_mech >= 0.0 {
+            p_mech * ctx.inv_drive
+        } else {
+            p_mech * ctx.regen
+        };
+        l_wh[l] = (p_drive + ctx.aux).max(0.0) * (s * ctx.inv_v) * ctx.inv_3600;
+        l_al[l] = abs_l;
+        l_ac[l] = abs_c;
+    }
+
+    if flag {
+        for l in 0..8 {
+            let s = dss[l];
+            let sh = ds_horiz[l];
+            let cross_pct = if sh > 1e-6 && has_dem {
+                let gx = 0.5_f32 * (pgx[l] + gxs[l]);
+                let gy = 0.5_f32 * (pgy[l] + gys[l]);
+                100.0_f32 * (gx * (-dys[l] / sh) + gy * (dxs[l] / sh))
+            } else {
+                0.0
+            };
+            let abs_c = fabs_f32(cross_pct);
+            if s <= 1e-6 {
+                if abs_c > ctx.max_cross_lim {
+                    return Err(SegmentHazard::SlopeExceeded {
+                        long_slope_pct: 0.0,
+                        max_long_slope_pct: ctx.max_long_pct,
+                        cross_slope_pct: cross_pct,
+                        max_cross_slope_pct: ctx.max_cross_pct,
+                    });
+                }
+                if abs_c > st.max_cross {
+                    st.max_cross = abs_c;
+                }
+                continue;
+            }
+            let long_pct = if sh > 1e-6 {
+                100.0_f32 * dzs[l] / sh
+            } else {
+                f32::INFINITY
+            };
+            let abs_l = fabs_f32(long_pct);
+            if abs_l > ctx.max_long_lim || abs_c > ctx.max_cross_lim {
+                return Err(SegmentHazard::SlopeExceeded {
+                    long_slope_pct: long_pct,
+                    max_long_slope_pct: ctx.max_long_pct,
+                    cross_slope_pct: cross_pct,
+                    max_cross_slope_pct: ctx.max_cross_pct,
+                });
+            }
+            let inv_s = 1.0_f32 / s;
+            let p_mech = ctx.mg_v * (ctx.c_rr * (sh * inv_s) + (dzs[l] * inv_s));
+            let p_drive = if p_mech >= 0.0 {
+                p_mech * ctx.inv_drive
+            } else {
+                p_mech * ctx.regen
+            };
+            let dur = s * ctx.inv_v;
+            st.total_dist += s as f64;
+            st.total_dur += dur as f64;
+            st.total_wh += ((p_drive + ctx.aux).max(0.0) * dur * ctx.inv_3600) as f64;
+            if abs_l > st.max_long {
+                st.max_long = abs_l;
+            }
+            if abs_c > st.max_cross {
+                st.max_cross = abs_c;
+            }
+        }
+    } else {
+        let s_sum = ((dss[0] + dss[1]) + (dss[2] + dss[3]))
+            + ((dss[4] + dss[5]) + (dss[6] + dss[7]));
+        let w_sum = ((l_wh[0] + l_wh[1]) + (l_wh[2] + l_wh[3]))
+            + ((l_wh[4] + l_wh[5]) + (l_wh[6] + l_wh[7]));
+        st.total_dist += s_sum as f64;
+        st.total_dur += (s_sum * ctx.inv_v) as f64;
+        st.total_wh += w_sum as f64;
+        let ml = l_al[0]
+            .max(l_al[1])
+            .max(l_al[2].max(l_al[3]))
+            .max(l_al[4].max(l_al[5]).max(l_al[6].max(l_al[7])));
+        let mc = l_ac[0]
+            .max(l_ac[1])
+            .max(l_ac[2].max(l_ac[3]))
+            .max(l_ac[4].max(l_ac[5]).max(l_ac[6].max(l_ac[7])));
+        if ml > st.max_long {
+            st.max_long = ml;
+        }
+        if mc > st.max_cross {
+            st.max_cross = mc;
+        }
+    }
+
+    st.prev_x = bx[7];
+    st.prev_y = by[7];
+    st.prev_z = zs[7];
+    st.prev_gx = gxs[7];
+    st.prev_gy = gys[7];
+    Ok(())
+}
+
+/// Always-inlined 4-wide relative-`f32` tail chunk evaluator.
+#[inline(always)]
+fn flush_turn_chunk_4(
+    bx: [f32; 4],
+    by: [f32; 4],
+    bs: [f32; 4],
+    is_final_last: bool,
+    ctx: &StreamTurnCtx,
+    dem: Option<&DemGrid>,
+    st: &mut StreamTurnState,
+) -> Result<(), SegmentHazard> {
+    let mut inside = true;
+    for l in 0..4 {
+        inside &= bx[l] >= ctx.rx0 && bx[l] <= ctx.rx1 && by[l] >= ctx.ry0 && by[l] <= ctx.ry1;
+    }
+    if !inside {
+        return Err(SegmentHazard::SlopeExceeded {
+            long_slope_pct: f32::NAN,
+            max_long_slope_pct: ctx.max_long_pct,
+            cross_slope_pct: f32::NAN,
+            max_cross_slope_pct: ctx.max_cross_pct,
+        });
+    }
+
+    let has_dem = dem.is_some();
+    let (mut zs, gxs, gys) = if let Some(grid) = dem {
+        grid.sample_elev_and_grad_x4_f32(bx, by)
+    } else {
+        let mut lz = [ctx.ez0; 4];
+        if ctx.inv_tl > 0.0 {
+            for l in 0..4 {
+                lz[l] = ctx.ez0 + (bs[l] * ctx.inv_tl).clamp(0.0, 1.0) * ctx.dz_tot;
+            }
+        }
+        (lz, [0.0; 4], [0.0; 4])
+    };
+    if is_final_last {
+        zs[3] = ctx.ez1;
+    }
+
+    let px = [st.prev_x, bx[0], bx[1], bx[2]];
+    let py = [st.prev_y, by[0], by[1], by[2]];
+    let pz = [st.prev_z, zs[0], zs[1], zs[2]];
+    let pgx = [st.prev_gx, gxs[0], gxs[1], gxs[2]];
+    let pgy = [st.prev_gy, gys[0], gys[1], gys[2]];
+
+    let mut dxs = [0.0_f32; 4];
+    let mut dys = [0.0_f32; 4];
+    let mut dzs = [0.0_f32; 4];
+    let mut horiz2 = [0.0_f32; 4];
+    let mut len2 = [0.0_f32; 4];
+    for l in 0..4 {
+        let dx = bx[l] - px[l];
+        let dy = by[l] - py[l];
+        let dz = zs[l] - pz[l];
+        dxs[l] = dx;
+        dys[l] = dy;
+        dzs[l] = dz;
+        let h2 = dx * dx + dy * dy;
+        horiz2[l] = h2;
+        len2[l] = h2 + dz * dz;
+    }
+    let ds_horiz = sqrt_x4_f32(horiz2);
+    let dss = sqrt_x4_f32(len2);
+
+    let mut flag = false;
+    let mut l_wh = [0.0_f32; 4];
+    let mut l_al = [0.0_f32; 4];
+    let mut l_ac = [0.0_f32; 4];
+    for l in 0..4 {
+        let s = dss[l];
+        let sh = ds_horiz[l];
+        let inv_h = 1.0_f32 / sh;
+        let gx = 0.5_f32 * (pgx[l] + gxs[l]);
+        let gy = 0.5_f32 * (pgy[l] + gys[l]);
+        let cross_pct = if has_dem {
+            100.0_f32 * (gx * (-dys[l] * inv_h) + gy * (dxs[l] * inv_h))
+        } else {
+            0.0
+        };
+        let abs_c = fabs_f32(cross_pct);
+        let abs_l = fabs_f32(100.0_f32 * dzs[l] * inv_h);
+        let ok = (sh > 1e-6)
+            & (s > 1e-6)
+            & (abs_l <= ctx.max_long_lim)
+            & (abs_c <= ctx.max_cross_lim);
+        flag |= !ok;
+        let inv_s = 1.0_f32 / s;
+        let p_mech = ctx.mg_v * (ctx.c_rr * (sh * inv_s) + (dzs[l] * inv_s));
+        let p_drive = if p_mech >= 0.0 {
+            p_mech * ctx.inv_drive
+        } else {
+            p_mech * ctx.regen
+        };
+        l_wh[l] = (p_drive + ctx.aux).max(0.0) * (s * ctx.inv_v) * ctx.inv_3600;
+        l_al[l] = abs_l;
+        l_ac[l] = abs_c;
+    }
+
+    if flag {
+        for l in 0..4 {
+            let s = dss[l];
+            let sh = ds_horiz[l];
+            let cross_pct = if sh > 1e-6 && has_dem {
+                let gx = 0.5_f32 * (pgx[l] + gxs[l]);
+                let gy = 0.5_f32 * (pgy[l] + gys[l]);
+                100.0_f32 * (gx * (-dys[l] / sh) + gy * (dxs[l] / sh))
+            } else {
+                0.0
+            };
+            let abs_c = fabs_f32(cross_pct);
+            if s <= 1e-6 {
+                if abs_c > ctx.max_cross_lim {
+                    return Err(SegmentHazard::SlopeExceeded {
+                        long_slope_pct: 0.0,
+                        max_long_slope_pct: ctx.max_long_pct,
+                        cross_slope_pct: cross_pct,
+                        max_cross_slope_pct: ctx.max_cross_pct,
+                    });
+                }
+                if abs_c > st.max_cross {
+                    st.max_cross = abs_c;
+                }
+                continue;
+            }
+            let long_pct = if sh > 1e-6 {
+                100.0_f32 * dzs[l] / sh
+            } else {
+                f32::INFINITY
+            };
+            let abs_l = fabs_f32(long_pct);
+            if abs_l > ctx.max_long_lim || abs_c > ctx.max_cross_lim {
+                return Err(SegmentHazard::SlopeExceeded {
+                    long_slope_pct: long_pct,
+                    max_long_slope_pct: ctx.max_long_pct,
+                    cross_slope_pct: cross_pct,
+                    max_cross_slope_pct: ctx.max_cross_pct,
+                });
+            }
+            let inv_s = 1.0_f32 / s;
+            let p_mech = ctx.mg_v * (ctx.c_rr * (sh * inv_s) + (dzs[l] * inv_s));
+            let p_drive = if p_mech >= 0.0 {
+                p_mech * ctx.inv_drive
+            } else {
+                p_mech * ctx.regen
+            };
+            let dur = s * ctx.inv_v;
+            st.total_dist += s as f64;
+            st.total_dur += dur as f64;
+            st.total_wh += ((p_drive + ctx.aux).max(0.0) * dur * ctx.inv_3600) as f64;
+            if abs_l > st.max_long {
+                st.max_long = abs_l;
+            }
+            if abs_c > st.max_cross {
+                st.max_cross = abs_c;
+            }
+        }
+    } else {
+        let s_sum = (dss[0] + dss[1]) + (dss[2] + dss[3]);
+        st.total_dist += s_sum as f64;
+        st.total_dur += (s_sum * ctx.inv_v) as f64;
+        st.total_wh += ((l_wh[0] + l_wh[1]) + (l_wh[2] + l_wh[3])) as f64;
+        let ml = l_al[0].max(l_al[1]).max(l_al[2].max(l_al[3]));
+        let mc = l_ac[0].max(l_ac[1]).max(l_ac[2].max(l_ac[3]));
+        if ml > st.max_long {
+            st.max_long = ml;
+        }
+        if mc > st.max_cross {
+            st.max_cross = mc;
+        }
+    }
+
+    st.prev_x = bx[3];
+    st.prev_y = by[3];
+    st.prev_z = zs[3];
+    st.prev_gx = gxs[3];
+    st.prev_gy = gys[3];
+    Ok(())
+}
+
+/// Evaluates a forward-only turn polyline in a single fused 8-wide relative-`f32` SIMD pass
+/// without storing any waypoints (zero heap allocations, zero arena writes).
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn eval_forward_turn_streaming_f32(
+    start: Pose2D,
+    goal: Pose2D,
+    exit_z_m: f64,
+    entry_z_m: f64,
+    segs: &[MotionSegment; 3],
+    check_goal: bool,
+    rect: [f64; 4],
+    effective_clearance: f64,
+    r: f64,
+    step_m: f64,
+    arc_cap_rad: f64,
+    robot: &RobotProfile,
+    dem: Option<&DemGrid>,
+) -> Result<(f64, f64, f64, f64, f64), SegmentHazard> {
+    let total_len: f64 = segs[0].length_m + segs[1].length_m + segs[2].length_m;
+    let c = effective_clearance - 1e-6;
+    let x0 = rect[0] + c;
+    let x1 = rect[1] - c;
+    let y0 = rect[2] + c;
+    let y1 = rect[3] - c;
+
+    let nan_hazard = || SegmentHazard::SlopeExceeded {
+        long_slope_pct: f32::NAN,
+        max_long_slope_pct: robot.max_long_slope_pct,
+        cross_slope_pct: f32::NAN,
+        max_cross_slope_pct: robot.max_cross_slope_pct,
+    };
+
+    if start.x_m < x0 || start.x_m > x1 || start.y_m < y0 || start.y_m > y1 {
+        return Err(nan_hazard());
+    }
+
+    let (ox, oy) = dem.map_or((start.x_m, start.y_m), |g| {
+        (g.origin_east_m, g.origin_north_m)
+    });
+    let v = robot.headland_speed_m_s.max(1e-6);
+    let ctx = StreamTurnCtx {
+        rx0: (x0 - ox) as f32,
+        rx1: (x1 - ox) as f32,
+        ry0: (y0 - oy) as f32,
+        ry1: (y1 - oy) as f32,
+        c_rr: robot.rolling_coeff,
+        inv_v: 1.0_f32 / v,
+        inv_drive: 1.0_f32 / robot.drive_efficiency,
+        regen: robot.regen_efficiency,
+        aux: robot.aux_power_w,
+        mg_v: robot.mass_kg * (crate::types::GRAVITY_M_S2 as f32) * v,
+        max_long_lim: robot.max_long_slope_pct + 1e-5,
+        max_cross_lim: robot.max_cross_slope_pct + 1e-5,
+        inv_3600: 1.0_f32 / 3600.0,
+        inv_tl: if total_len > 1e-9 {
+            (1.0 / total_len) as f32
+        } else {
+            0.0
+        },
+        ez0: exit_z_m as f32,
+        ez1: entry_z_m as f32,
+        dz_tot: (entry_z_m - exit_z_m) as f32,
+        max_long_pct: robot.max_long_slope_pct,
+        max_cross_pct: robot.max_cross_slope_pct,
+    };
+
+    let init_x = (start.x_m - ox) as f32;
+    let init_y = (start.y_m - oy) as f32;
+    let (init_gx, init_gy) = if let Some(grid) = dem {
+        let (_, gx, gy) = grid.sample_elev_and_grad_f32(init_x, init_y);
+        (gx, gy)
+    } else {
+        (0.0_f32, 0.0_f32)
+    };
+    let mut state = StreamTurnState {
+        prev_x: init_x,
+        prev_y: init_y,
+        prev_z: ctx.ez0,
+        prev_gx: init_gx,
+        prev_gy: init_gy,
+        total_dist: 0.0,
+        total_dur: 0.0,
+        total_wh: 0.0,
+        max_long: 0.0,
+        max_cross: 0.0,
+    };
+
+    let mut buf_x = [0.0_f32; 8];
+    let mut buf_y = [0.0_f32; 8];
+    let mut buf_s = [0.0_f32; 8];
+    let mut buf_len = 0usize;
+
+    let mut first_active: Option<usize> = None;
+    let mut last_active: Option<usize> = None;
+    for (i, s) in segs.iter().enumerate() {
+        if s.length_m > 1e-7 {
+            if first_active.is_none() {
+                first_active = Some(i);
+            }
+            last_active = Some(i);
+        }
+    }
+
+    let mut cur_pose = start;
+    let mut cur_c = cos(start.heading_rad);
+    let mut cur_s = sin(start.heading_rad);
+    let mut s_acc = 0.0_f64;
+    let inv_r = 1.0 / r;
+    let mut last_x = start.x_m;
+    let mut last_y = start.y_m;
+
+    macro_rules! push_pt {
+        ($x:expr, $y:expr, $st:expr) => {{
+            let px_v: f64 = $x;
+            let py_v: f64 = $y;
+            let dx_chk = px_v - last_x;
+            let dy_chk = py_v - last_y;
+            if dx_chk * dx_chk + dy_chk * dy_chk > 1e-14 {
+                if buf_len == 8 {
+                    flush_turn_chunk_8(buf_x, buf_y, buf_s, false, &ctx, dem, &mut state)?;
+                    buf_len = 0;
+                }
+                buf_x[buf_len] = (px_v - ox) as f32;
+                buf_y[buf_len] = (py_v - oy) as f32;
+                buf_s[buf_len] = ($st) as f32;
+                buf_len += 1;
+                last_x = px_v;
+                last_y = py_v;
+            }
+        }};
+    }
+
+    for (seg_idx, &seg) in segs.iter().enumerate() {
+        if seg.length_m <= 1e-7 {
+            continue;
+        }
+        let c0 = cur_c;
+        let s0 = cur_s;
+
+        match seg.kind {
+            MotionKind::Straight => {
+                let max_step = step_m.clamp(0.25, 2.5);
+                let n = (ceil(seg.length_m / max_step) as usize).max(1);
+                let ds_step = seg.length_m / n as f64;
+                let dx_step = c0 * ds_step;
+                let dy_step = s0 * ds_step;
+                for k in 1..=n {
+                    let kf = k as f64;
+                    push_pt!(
+                        cur_pose.x_m + kf * dx_step,
+                        cur_pose.y_m + kf * dy_step,
+                        s_acc + kf * ds_step
+                    );
+                }
+                cur_pose = Pose2D {
+                    x_m: cur_pose.x_m + seg.length_m * c0,
+                    y_m: cur_pose.y_m + seg.length_m * s0,
+                    heading_rad: cur_pose.heading_rad,
+                };
+            }
+            MotionKind::LeftArc | MotionKind::RightArc => {
+                let sign = if matches!(seg.kind, MotionKind::LeftArc) {
+                    1.0
+                } else {
+                    -1.0
+                };
+                let cx = cur_pose.x_m - sign * r * s0;
+                let cy = cur_pose.y_m + sign * r * c0;
+                let omega = sign * inv_r;
+
+                let max_step = if arc_cap_rad > 0.0 {
+                    step_m.clamp(0.15, 1.0).min(arc_cap_rad * r)
+                } else {
+                    -arc_cap_rad * r
+                };
+                let micro_s = (0.008 * r).min(0.25 * seg.length_m).max(1e-4);
+                let need_start_micro = Some(seg_idx) == first_active && micro_s < seg.length_m;
+                let need_end_micro = Some(seg_idx) == last_active && micro_s < seg.length_m;
+
+                let (interior_start, mut ct, mut st) = if need_start_micro {
+                    let th = cur_pose.heading_rad + omega * micro_s;
+                    let c_m = cos(th);
+                    let s_m = sin(th);
+                    push_pt!(cx + sign * r * s_m, cy - sign * r * c_m, s_acc + micro_s);
+                    (micro_s, c_m, s_m)
+                } else {
+                    (0.0, c0, s0)
+                };
+                let interior_end =
+                    if need_end_micro && seg.length_m - micro_s > interior_start + 1e-6 {
+                        seg.length_m - micro_s
+                    } else {
+                        seg.length_m
+                    };
+                let span = interior_end - interior_start;
+                let mut last_s = interior_start;
+                if span > 1e-7 {
+                    let n = (ceil(span / max_step) as usize).max(1);
+                    let ds = span / (n as f64);
+                    let dth = omega * ds;
+                    let cd = cos(dth);
+                    let sd = sin(dth);
+                    for k in 1..=n {
+                        let next_c = ct * cd - st * sd;
+                        let next_s = st * cd + ct * sd;
+                        ct = next_c;
+                        st = next_s;
+                        let s_val = interior_start + (k as f64) * ds;
+                        push_pt!(cx + sign * r * st, cy - sign * r * ct, s_acc + s_val);
+                        last_s = s_val;
+                    }
+                }
+                let end_th = cur_pose.heading_rad + omega * seg.length_m;
+                let (end_c, end_s) = if last_s < seg.length_m - 1e-7 {
+                    (cos(end_th), sin(end_th))
+                } else {
+                    (ct, st)
+                };
+                let end_x = cx + sign * r * end_s;
+                let end_y = cy - sign * r * end_c;
+                if last_s < seg.length_m - 1e-7 {
+                    push_pt!(end_x, end_y, s_acc + seg.length_m);
+                }
+                cur_pose = Pose2D {
+                    x_m: end_x,
+                    y_m: end_y,
+                    heading_rad: wrap_angle(end_th),
+                };
+                cur_c = end_c;
+                cur_s = end_s;
+            }
+        }
+        s_acc += seg.length_m;
+    }
+
+    if check_goal {
+        let dx = cur_pose.x_m - goal.x_m;
+        let dy = cur_pose.y_m - goal.y_m;
+        let ang_err = fabs(angle_diff(cur_pose.heading_rad, goal.heading_rad));
+        if dx * dx + dy * dy > 1e-6 || ang_err > 1e-3 {
+            return Err(nan_hazard());
+        }
+    }
+
+    if buf_len == 8 {
+        flush_turn_chunk_8(buf_x, buf_y, buf_s, true, &ctx, dem, &mut state)?;
+    } else {
+        let mut tail_start = 0usize;
+        if buf_len >= 4 {
+            flush_turn_chunk_4(
+                [buf_x[0], buf_x[1], buf_x[2], buf_x[3]],
+                [buf_y[0], buf_y[1], buf_y[2], buf_y[3]],
+                [buf_s[0], buf_s[1], buf_s[2], buf_s[3]],
+                buf_len == 4,
+                &ctx,
+                dem,
+                &mut state,
+            )?;
+            tail_start = 4;
+        }
+        let has_dem = dem.is_some();
+        for idx in tail_start..buf_len {
+            let x = buf_x[idx];
+            let y = buf_y[idx];
+            if x < ctx.rx0 || x > ctx.rx1 || y < ctx.ry0 || y > ctx.ry1 {
+                return Err(nan_hazard());
+            }
+            let is_last = idx + 1 == buf_len;
+            let (z, gx_cur, gy_cur) = if let Some(grid) = dem {
+                let (gz, gx, gy) = grid.sample_elev_and_grad_f32(x, y);
+                (if is_last { ctx.ez1 } else { gz }, gx, gy)
+            } else {
+                let lz = if is_last {
+                    ctx.ez1
+                } else if ctx.inv_tl > 0.0 {
+                    ctx.ez0 + (buf_s[idx] * ctx.inv_tl).clamp(0.0, 1.0) * ctx.dz_tot
+                } else {
+                    ctx.ez0
+                };
+                (lz, 0.0, 0.0)
+            };
+            let dx = x - state.prev_x;
+            let dy = y - state.prev_y;
+            let dz = z - state.prev_z;
+            let sh = sqrt_f32(dx * dx + dy * dy);
+            let s = sqrt_f32(sh * sh + dz * dz);
+            let cross_pct = if sh > 1e-6 && has_dem {
+                let gx = 0.5_f32 * (state.prev_gx + gx_cur);
+                let gy = 0.5_f32 * (state.prev_gy + gy_cur);
+                100.0_f32 * (gx * (-dy / sh) + gy * (dx / sh))
+            } else {
+                0.0
+            };
+            let abs_c = fabs_f32(cross_pct);
+            if s <= 1e-6 {
+                if abs_c > ctx.max_cross_lim {
+                    return Err(SegmentHazard::SlopeExceeded {
+                        long_slope_pct: 0.0,
+                        max_long_slope_pct: ctx.max_long_pct,
+                        cross_slope_pct: cross_pct,
+                        max_cross_slope_pct: ctx.max_cross_pct,
+                    });
+                }
+                if abs_c > state.max_cross {
+                    state.max_cross = abs_c;
+                }
+            } else {
+                let long_pct = if sh > 1e-6 {
+                    100.0_f32 * dz / sh
+                } else {
+                    f32::INFINITY
+                };
+                let abs_l = fabs_f32(long_pct);
+                if abs_l > ctx.max_long_lim || abs_c > ctx.max_cross_lim {
+                    return Err(SegmentHazard::SlopeExceeded {
+                        long_slope_pct: long_pct,
+                        max_long_slope_pct: ctx.max_long_pct,
+                        cross_slope_pct: cross_pct,
+                        max_cross_slope_pct: ctx.max_cross_pct,
+                    });
+                }
+                let inv_s = 1.0_f32 / s;
+                let p_mech = ctx.mg_v * (ctx.c_rr * (sh * inv_s) + (dz * inv_s));
+                let p_drive = if p_mech >= 0.0 {
+                    p_mech * ctx.inv_drive
+                } else {
+                    p_mech * ctx.regen
+                };
+                let dur = s * ctx.inv_v;
+                state.total_dist += s as f64;
+                state.total_dur += dur as f64;
+                state.total_wh += ((p_drive + ctx.aux).max(0.0) * dur * ctx.inv_3600) as f64;
+                if abs_l > state.max_long {
+                    state.max_long = abs_l;
+                }
+                if abs_c > state.max_cross {
+                    state.max_cross = abs_c;
+                }
+            }
+            state.prev_x = x;
+            state.prev_y = y;
+            state.prev_z = z;
+            state.prev_gx = gx_cur;
+            state.prev_gy = gy_cur;
+        }
+    }
+
+    Ok((
+        state.total_dist,
+        state.total_dur,
+        state.total_wh,
+        state.max_long as f64,
+        state.max_cross as f64,
+    ))
+}
+
+/// Evaluates a forward-only turn polyline in a single fused 4-wide relative-`f32` DEM +
+/// terramechanics pass (used for non-rectangular headland polygons and skid-steer turns).
 /// `waypoints[k][2]` initially holds arc length `s` and is overwritten with exact elevation `z`.
+#[inline(always)]
 fn eval_forward_turn_fused(
     waypoints: &mut [[f64; 3]],
     exit_z_m: f64,
@@ -805,64 +1627,73 @@ fn eval_forward_turn_fused(
         return Ok((0.0, 0.0, 0.0, 0.0, 0.0));
     }
 
-    let mass = robot.mass_kg as f64;
-    let c_rr = robot.rolling_coeff as f64;
-    let v = (robot.headland_speed_m_s as f64).max(1e-6);
-    let inv_v = 1.0 / v;
-    let inv_drive = 1.0 / (robot.drive_efficiency as f64);
-    let regen = robot.regen_efficiency as f64;
-    let aux = robot.aux_power_w as f64;
-    let mg_v = mass * crate::types::GRAVITY_M_S2 * v;
-    let max_long_lim = (robot.max_long_slope_pct as f64) + 1e-6;
-    let max_cross_lim = (robot.max_cross_slope_pct as f64) + 1e-6;
-    let inv_3600 = 1.0 / 3600.0;
+    let c_rr = robot.rolling_coeff;
+    let v = robot.headland_speed_m_s.max(1e-6);
+    let inv_v = 1.0_f32 / v;
+    let inv_drive = 1.0_f32 / robot.drive_efficiency;
+    let regen = robot.regen_efficiency;
+    let aux = robot.aux_power_w;
+    let mg_v = robot.mass_kg * (crate::types::GRAVITY_M_S2 as f32) * v;
+    let max_long_lim = robot.max_long_slope_pct + 1e-5;
+    let max_cross_lim = robot.max_cross_slope_pct + 1e-5;
+    let inv_3600 = 1.0_f32 / 3600.0;
+    let has_dem = dem.is_some();
+    let (ox, oy) = dem.map_or((waypoints[0][0], waypoints[0][1]), |g| {
+        (g.origin_east_m, g.origin_north_m)
+    });
+    let inv_tl = if total_len > 1e-9 {
+        (1.0 / total_len) as f32
+    } else {
+        0.0
+    };
+    let ez0 = exit_z_m as f32;
+    let ez1 = entry_z_m as f32;
+    let dz_tot = (entry_z_m - exit_z_m) as f32;
 
-    let mut total_dist = 0.0;
-    let mut total_dur = 0.0;
-    let mut total_wh = 0.0;
-    let mut max_long = 0.0_f64;
-    let mut max_cross = 0.0_f64;
+    let mut total_dist = 0.0_f64;
+    let mut total_dur = 0.0_f64;
+    let mut total_wh = 0.0_f64;
+    let mut max_long = 0.0_f32;
+    let mut max_cross = 0.0_f32;
 
-    let mut prev_x = waypoints[0][0];
-    let mut prev_y = waypoints[0][1];
-    let mut prev_z = exit_z_m;
+    let mut prev_x = (waypoints[0][0] - ox) as f32;
+    let mut prev_y = (waypoints[0][1] - oy) as f32;
+    let mut prev_z = ez0;
     let (mut prev_gx, mut prev_gy) = if let Some(grid) = dem {
-        let (_, gx, gy) = grid.sample_elev_and_grad(prev_x, prev_y);
+        let (_, gx, gy) = grid.sample_elev_and_grad_f32(prev_x, prev_y);
         (gx, gy)
     } else {
-        (0.0, 0.0)
+        (0.0_f32, 0.0_f32)
     };
     waypoints[0][2] = exit_z_m;
 
     let mut k = 1usize;
     while k + 3 < n {
-        let mut xs = [0.0_f64; 4];
-        let mut ys = [0.0_f64; 4];
-        let mut ss = [0.0_f64; 4];
+        let mut xs = [0.0_f32; 4];
+        let mut ys = [0.0_f32; 4];
+        let mut ss = [0.0_f32; 4];
         for lane in 0..4 {
             let wp = waypoints[k + lane];
-            xs[lane] = wp[0];
-            ys[lane] = wp[1];
-            ss[lane] = wp[2];
+            xs[lane] = (wp[0] - ox) as f32;
+            ys[lane] = (wp[1] - oy) as f32;
+            ss[lane] = wp[2] as f32;
         }
         let (mut zs, gxs, gys) = if let Some(grid) = dem {
-            grid.sample_elev_and_grad_x4(xs, ys)
+            grid.sample_elev_and_grad_x4_f32(xs, ys)
         } else {
-            let mut lz = [exit_z_m; 4];
-            if total_len > 1e-9 {
-                let inv_tl = 1.0 / total_len;
-                let dz_tot = entry_z_m - exit_z_m;
+            let mut lz = [ez0; 4];
+            if inv_tl > 0.0 {
                 for lane in 0..4 {
-                    lz[lane] = exit_z_m + (ss[lane] * inv_tl).clamp(0.0, 1.0) * dz_tot;
+                    lz[lane] = ez0 + (ss[lane] * inv_tl).clamp(0.0, 1.0) * dz_tot;
                 }
             }
             (lz, [0.0; 4], [0.0; 4])
         };
         if k + 3 == n - 1 {
-            zs[3] = entry_z_m;
+            zs[3] = ez1;
         }
         for lane in 0..4 {
-            waypoints[k + lane][2] = zs[lane];
+            waypoints[k + lane][2] = zs[lane] as f64;
         }
 
         let px = [prev_x, xs[0], xs[1], xs[2]];
@@ -871,11 +1702,11 @@ fn eval_forward_turn_fused(
         let pgx = [prev_gx, gxs[0], gxs[1], gxs[2]];
         let pgy = [prev_gy, gys[0], gys[1], gys[2]];
 
-        let mut dxs = [0.0_f64; 4];
-        let mut dys = [0.0_f64; 4];
-        let mut dzs = [0.0_f64; 4];
-        let mut horiz2 = [0.0_f64; 4];
-        let mut len2 = [0.0_f64; 4];
+        let mut dxs = [0.0_f32; 4];
+        let mut dys = [0.0_f32; 4];
+        let mut dzs = [0.0_f32; 4];
+        let mut horiz2 = [0.0_f32; 4];
+        let mut len2 = [0.0_f32; 4];
         for lane in 0..4 {
             let dx = xs[lane] - px[lane];
             let dy = ys[lane] - py[lane];
@@ -887,33 +1718,32 @@ fn eval_forward_turn_fused(
             horiz2[lane] = h2;
             len2[lane] = h2 + dz * dz;
         }
-        let ds_horiz = sqrt_x4(horiz2);
-        let dss = sqrt_x4(len2);
+        let ds_horiz = sqrt_x4_f32(horiz2);
+        let dss = sqrt_x4_f32(len2);
 
-        // Branchless 4-lane fast path (vectorizable selects); any degenerate or hazardous lane
-        // falls back to the exact scalar replay below with identical accumulation order.
-        let has_dem = dem.is_some();
         let mut flag = false;
-        let mut l_wh = [0.0_f64; 4];
-        let mut l_al = [0.0_f64; 4];
-        let mut l_ac = [0.0_f64; 4];
+        let mut l_wh = [0.0_f32; 4];
+        let mut l_al = [0.0_f32; 4];
+        let mut l_ac = [0.0_f32; 4];
         for lane in 0..4 {
             let s = dss[lane];
             let sh = ds_horiz[lane];
-            let inv_h = 1.0 / sh;
-            let gx = 0.5 * (pgx[lane] + gxs[lane]);
-            let gy = 0.5 * (pgy[lane] + gys[lane]);
+            let inv_h = 1.0_f32 / sh;
+            let gx = 0.5_f32 * (pgx[lane] + gxs[lane]);
+            let gy = 0.5_f32 * (pgy[lane] + gys[lane]);
             let cross_pct = if has_dem {
-                100.0 * (gx * (-dys[lane] * inv_h) + gy * (dxs[lane] * inv_h))
+                100.0_f32 * (gx * (-dys[lane] * inv_h) + gy * (dxs[lane] * inv_h))
             } else {
                 0.0
             };
-            let abs_c = fabs(cross_pct);
-            let abs_l = fabs(100.0 * dzs[lane] / sh);
-            // NaN-safe: any NaN fails the `ok` test and takes the exact scalar replay path.
-            let ok = (sh > 1e-9) & (s > 1e-12) & (abs_l <= max_long_lim) & (abs_c <= max_cross_lim);
+            let abs_c = fabs_f32(cross_pct);
+            let abs_l = fabs_f32(100.0_f32 * dzs[lane] * inv_h);
+            let ok = (sh > 1e-6)
+                & (s > 1e-6)
+                & (abs_l <= max_long_lim)
+                & (abs_c <= max_cross_lim);
             flag |= !ok;
-            let inv_s = 1.0 / s;
+            let inv_s = 1.0_f32 / s;
             let p_mech = mg_v * (c_rr * (sh * inv_s) + (dzs[lane] * inv_s));
             let p_drive = if p_mech >= 0.0 {
                 p_mech * inv_drive
@@ -925,17 +1755,17 @@ fn eval_forward_turn_fused(
             l_ac[lane] = abs_c;
         }
         if !flag {
-            for lane in 0..4 {
-                let s = dss[lane];
-                total_dist += s;
-                total_dur += s * inv_v;
-                total_wh += l_wh[lane];
-                if l_al[lane] > max_long {
-                    max_long = l_al[lane];
-                }
-                if l_ac[lane] > max_cross {
-                    max_cross = l_ac[lane];
-                }
+            let s_sum = (dss[0] + dss[1]) + (dss[2] + dss[3]);
+            total_dist += s_sum as f64;
+            total_dur += (s_sum * inv_v) as f64;
+            total_wh += ((l_wh[0] + l_wh[1]) + (l_wh[2] + l_wh[3])) as f64;
+            let ml = l_al[0].max(l_al[1]).max(l_al[2].max(l_al[3]));
+            let mc = l_ac[0].max(l_ac[1]).max(l_ac[2].max(l_ac[3]));
+            if ml > max_long {
+                max_long = ml;
+            }
+            if mc > max_cross {
+                max_cross = mc;
             }
             prev_x = xs[3];
             prev_y = ys[3];
@@ -949,21 +1779,20 @@ fn eval_forward_turn_fused(
         for lane in 0..4 {
             let s = dss[lane];
             let sh = ds_horiz[lane];
-            let cross_pct = if sh > 1e-9 && dem.is_some() {
-                let gx = 0.5 * (pgx[lane] + gxs[lane]);
-                let gy = 0.5 * (pgy[lane] + gys[lane]);
-                let inv_h = 1.0 / sh;
-                100.0 * (gx * (-dys[lane] * inv_h) + gy * (dxs[lane] * inv_h))
+            let cross_pct = if sh > 1e-6 && has_dem {
+                let gx = 0.5_f32 * (pgx[lane] + gxs[lane]);
+                let gy = 0.5_f32 * (pgy[lane] + gys[lane]);
+                100.0_f32 * (gx * (-dys[lane] / sh) + gy * (dxs[lane] / sh))
             } else {
                 0.0
             };
-            let abs_c = fabs(cross_pct);
-            if s <= 1e-12 {
+            let abs_c = fabs_f32(cross_pct);
+            if s <= 1e-6 {
                 if abs_c > max_cross_lim {
                     return Err(SegmentHazard::SlopeExceeded {
                         long_slope_pct: 0.0,
                         max_long_slope_pct: robot.max_long_slope_pct,
-                        cross_slope_pct: cross_pct as f32,
+                        cross_slope_pct: cross_pct,
                         max_cross_slope_pct: robot.max_cross_slope_pct,
                     });
                 }
@@ -972,21 +1801,21 @@ fn eval_forward_turn_fused(
                 }
                 continue;
             }
-            let long_pct = if sh > 1e-12 {
-                100.0 * dzs[lane] / sh
+            let long_pct = if sh > 1e-6 {
+                100.0_f32 * dzs[lane] / sh
             } else {
-                f64::INFINITY
+                f32::INFINITY
             };
-            let abs_l = fabs(long_pct);
+            let abs_l = fabs_f32(long_pct);
             if abs_l > max_long_lim || abs_c > max_cross_lim {
                 return Err(SegmentHazard::SlopeExceeded {
-                    long_slope_pct: long_pct as f32,
+                    long_slope_pct: long_pct,
                     max_long_slope_pct: robot.max_long_slope_pct,
-                    cross_slope_pct: cross_pct as f32,
+                    cross_slope_pct: cross_pct,
                     max_cross_slope_pct: robot.max_cross_slope_pct,
                 });
             }
-            let inv_s = 1.0 / s;
+            let inv_s = 1.0_f32 / s;
             let p_mech = mg_v * (c_rr * (sh * inv_s) + (dzs[lane] * inv_s));
             let p_drive = if p_mech >= 0.0 {
                 p_mech * inv_drive
@@ -994,9 +1823,9 @@ fn eval_forward_turn_fused(
                 p_mech * regen
             };
             let dur = s * inv_v;
-            total_dist += s;
-            total_dur += dur;
-            total_wh += (p_drive + aux).max(0.0) * dur * inv_3600;
+            total_dist += s as f64;
+            total_dur += dur as f64;
+            total_wh += ((p_drive + aux).max(0.0) * dur * inv_3600) as f64;
             if abs_l > max_long {
                 max_long = abs_l;
             }
@@ -1014,44 +1843,43 @@ fn eval_forward_turn_fused(
 
     while k < n {
         let wp = waypoints[k];
-        let x = wp[0];
-        let y = wp[1];
+        let x = (wp[0] - ox) as f32;
+        let y = (wp[1] - oy) as f32;
         let is_last = k == n - 1;
         let (z, gx_cur, gy_cur) = if let Some(grid) = dem {
-            let (gz, gx, gy) = grid.sample_elev_and_grad(x, y);
-            (if is_last { entry_z_m } else { gz }, gx, gy)
+            let (gz, gx, gy) = grid.sample_elev_and_grad_f32(x, y);
+            (if is_last { ez1 } else { gz }, gx, gy)
         } else {
             let lz = if is_last {
-                entry_z_m
-            } else if total_len > 1e-9 {
-                exit_z_m + (wp[2] / total_len).clamp(0.0, 1.0) * (entry_z_m - exit_z_m)
+                ez1
+            } else if inv_tl > 0.0 {
+                ez0 + ((wp[2] as f32) * inv_tl).clamp(0.0, 1.0) * dz_tot
             } else {
-                exit_z_m
+                ez0
             };
             (lz, 0.0, 0.0)
         };
-        waypoints[k][2] = z;
+        waypoints[k][2] = z as f64;
 
         let dx = x - prev_x;
         let dy = y - prev_y;
         let dz = z - prev_z;
-        let sh = sqrt(dx * dx + dy * dy);
-        let s = sqrt(sh * sh + dz * dz);
-        let cross_pct = if sh > 1e-9 && dem.is_some() {
-            let gx = 0.5 * (prev_gx + gx_cur);
-            let gy = 0.5 * (prev_gy + gy_cur);
-            let inv_h = 1.0 / sh;
-            100.0 * (gx * (-dy * inv_h) + gy * (dx * inv_h))
+        let sh = sqrt_f32(dx * dx + dy * dy);
+        let s = sqrt_f32(sh * sh + dz * dz);
+        let cross_pct = if sh > 1e-6 && has_dem {
+            let gx = 0.5_f32 * (prev_gx + gx_cur);
+            let gy = 0.5_f32 * (prev_gy + gy_cur);
+            100.0_f32 * (gx * (-dy / sh) + gy * (dx / sh))
         } else {
             0.0
         };
-        let abs_c = fabs(cross_pct);
-        if s <= 1e-12 {
+        let abs_c = fabs_f32(cross_pct);
+        if s <= 1e-6 {
             if abs_c > max_cross_lim {
                 return Err(SegmentHazard::SlopeExceeded {
                     long_slope_pct: 0.0,
                     max_long_slope_pct: robot.max_long_slope_pct,
-                    cross_slope_pct: cross_pct as f32,
+                    cross_slope_pct: cross_pct,
                     max_cross_slope_pct: robot.max_cross_slope_pct,
                 });
             }
@@ -1059,21 +1887,21 @@ fn eval_forward_turn_fused(
                 max_cross = abs_c;
             }
         } else {
-            let long_pct = if sh > 1e-12 {
-                100.0 * dz / sh
+            let long_pct = if sh > 1e-6 {
+                100.0_f32 * dz / sh
             } else {
-                f64::INFINITY
+                f32::INFINITY
             };
-            let abs_l = fabs(long_pct);
+            let abs_l = fabs_f32(long_pct);
             if abs_l > max_long_lim || abs_c > max_cross_lim {
                 return Err(SegmentHazard::SlopeExceeded {
-                    long_slope_pct: long_pct as f32,
+                    long_slope_pct: long_pct,
                     max_long_slope_pct: robot.max_long_slope_pct,
-                    cross_slope_pct: cross_pct as f32,
+                    cross_slope_pct: cross_pct,
                     max_cross_slope_pct: robot.max_cross_slope_pct,
                 });
             }
-            let inv_s = 1.0 / s;
+            let inv_s = 1.0_f32 / s;
             let p_mech = mg_v * (c_rr * (sh * inv_s) + (dz * inv_s));
             let p_drive = if p_mech >= 0.0 {
                 p_mech * inv_drive
@@ -1081,9 +1909,9 @@ fn eval_forward_turn_fused(
                 p_mech * regen
             };
             let dur = s * inv_v;
-            total_dist += s;
-            total_dur += dur;
-            total_wh += (p_drive + aux).max(0.0) * dur * inv_3600;
+            total_dist += s as f64;
+            total_dur += dur as f64;
+            total_wh += ((p_drive + aux).max(0.0) * dur * inv_3600) as f64;
             if abs_l > max_long {
                 max_long = abs_l;
             }
@@ -1099,11 +1927,18 @@ fn eval_forward_turn_fused(
         k += 1;
     }
 
-    Ok((total_dist, total_dur, total_wh, max_long, max_cross))
+    Ok((
+        total_dist,
+        total_dur,
+        total_wh,
+        max_long as f64,
+        max_cross as f64,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn evaluate_turn_candidate_into(
+#[inline(always)]
+fn evaluate_turn_candidate_scalar(
     kind: TurnKind,
     start: Pose2D,
     goal: Pose2D,
@@ -1121,104 +1956,151 @@ fn evaluate_turn_candidate_into(
     let r = robot.min_turn_radius_m as f64;
     let step_m = (cfg.arc_sample_step_m as f64).clamp(0.1, 2.0);
     let has_reverse = segs.iter().any(|s| s.reverse && s.length_m > 1e-7);
-    let (total_len, end_pose) = sample_motion_segments_xy_into(
-        start,
-        &segs,
-        r,
-        step_m,
-        turn_arc_cap_rad(cfg),
-        has_reverse,
-        waypoints,
-        edge_rev,
-    );
-
-    if check_goal {
-        let dx = end_pose.x_m - goal.x_m;
-        let dy = end_pose.y_m - goal.y_m;
-        let ang_err = fabs(angle_diff(end_pose.heading_rad, goal.heading_rad));
-        if dx * dx + dy * dy > 1e-6 || ang_err > 1e-3 {
-            return Err(SegmentHazard::SlopeExceeded {
-                long_slope_pct: f32::NAN,
-                max_long_slope_pct: robot.max_long_slope_pct,
-                cross_slope_pct: f32::NAN,
-                max_cross_slope_pct: robot.max_cross_slope_pct,
-            });
-        }
-    }
-
-    // Reject out-of-headland turns BEFORE any DEM lookups.
-    if !checker.polyline_inside(waypoints, effective_clearance) {
-        return Err(SegmentHazard::SlopeExceeded {
-            long_slope_pct: f32::NAN,
-            max_long_slope_pct: robot.max_long_slope_pct,
-            cross_slope_pct: f32::NAN,
-            max_cross_slope_pct: robot.max_cross_slope_pct,
-        });
-    }
-
     let rev_pen = (cfg.reverse_penalty_factor as f64).max(1.0);
 
-    let (total_dist, rev_dist, mut total_dur, mut total_wh, max_long, max_cross) = if !has_reverse {
-        let (td, tdur, twh, ml, mc) = eval_forward_turn_fused(
-            waypoints,
-            exit_z_m,
-            entry_z_m,
-            total_len,
-            robot,
-            cfg.dem.as_ref(),
-        )?;
-        (td, 0.0_f64, tdur, twh, ml, mc)
-    } else {
-        fill_waypoint_z(waypoints, exit_z_m, entry_z_m, total_len, cfg.dem.as_ref());
-        let mut td = 0.0;
-        let mut rd = 0.0;
-        let mut tdur = 0.0;
-        let mut twh = 0.0;
-        let mut ml = 0.0_f64;
-        let mut mc = 0.0_f64;
-        for (idx, win) in waypoints.windows(2).enumerate() {
-            let p0 = win[0];
-            let p1 = win[1];
-            let is_rev = edge_rev.get(idx).copied().unwrap_or(false);
-            let cross_pct = if let Some(grid) = cfg.dem.as_ref() {
-                let dx = p1[0] - p0[0];
-                let dy = p1[1] - p0[1];
-                let horiz = sqrt(dx * dx + dy * dy);
-                if horiz > 1e-9 {
-                    let (dz_dx, dz_dy) =
-                        grid.sample_gradient(0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1]));
-                    (100.0 * (dz_dx * (-dy / horiz) + dz_dy * (dx / horiz))) as f32
+    let (total_dist, rev_dist, mut total_dur, mut total_wh, max_long, max_cross) =
+        if !has_reverse {
+            if let Some(rect) = checker.axis_rect() {
+                let (td, tdur, twh, ml, mc) = eval_forward_turn_streaming_f32(
+                    start,
+                    goal,
+                    exit_z_m,
+                    entry_z_m,
+                    &segs,
+                    check_goal,
+                    rect,
+                    effective_clearance,
+                    r,
+                    step_m,
+                    turn_arc_cap_rad(cfg),
+                    robot,
+                    cfg.dem.as_ref(),
+                )?;
+                (td, 0.0_f64, tdur, twh, ml, mc)
+            } else {
+                let (total_len, end_pose) = sample_motion_segments_xy_into(
+                    start,
+                    &segs,
+                    r,
+                    step_m,
+                    turn_arc_cap_rad(cfg),
+                    false,
+                    waypoints,
+                    edge_rev,
+                );
+                if check_goal {
+                    let dx = end_pose.x_m - goal.x_m;
+                    let dy = end_pose.y_m - goal.y_m;
+                    let ang_err = fabs(angle_diff(end_pose.heading_rad, goal.heading_rad));
+                    if dx * dx + dy * dy > 1e-6 || ang_err > 1e-3 {
+                        return Err(SegmentHazard::SlopeExceeded {
+                            long_slope_pct: f32::NAN,
+                            max_long_slope_pct: robot.max_long_slope_pct,
+                            cross_slope_pct: f32::NAN,
+                            max_cross_slope_pct: robot.max_cross_slope_pct,
+                        });
+                    }
+                }
+                if !checker.polyline_inside(waypoints, effective_clearance) {
+                    return Err(SegmentHazard::SlopeExceeded {
+                        long_slope_pct: f32::NAN,
+                        max_long_slope_pct: robot.max_long_slope_pct,
+                        cross_slope_pct: f32::NAN,
+                        max_cross_slope_pct: robot.max_cross_slope_pct,
+                    });
+                }
+                let (td, tdur, twh, ml, mc) = eval_forward_turn_fused(
+                    waypoints,
+                    exit_z_m,
+                    entry_z_m,
+                    total_len,
+                    robot,
+                    cfg.dem.as_ref(),
+                )?;
+                (td, 0.0_f64, tdur, twh, ml, mc)
+            }
+        } else {
+            let (total_len, end_pose) = sample_motion_segments_xy_into(
+                start,
+                &segs,
+                r,
+                step_m,
+                turn_arc_cap_rad(cfg),
+                true,
+                waypoints,
+                edge_rev,
+            );
+            if check_goal {
+                let dx = end_pose.x_m - goal.x_m;
+                let dy = end_pose.y_m - goal.y_m;
+                let ang_err = fabs(angle_diff(end_pose.heading_rad, goal.heading_rad));
+                if dx * dx + dy * dy > 1e-6 || ang_err > 1e-3 {
+                    return Err(SegmentHazard::SlopeExceeded {
+                        long_slope_pct: f32::NAN,
+                        max_long_slope_pct: robot.max_long_slope_pct,
+                        cross_slope_pct: f32::NAN,
+                        max_cross_slope_pct: robot.max_cross_slope_pct,
+                    });
+                }
+            }
+            if !checker.polyline_inside(waypoints, effective_clearance) {
+                return Err(SegmentHazard::SlopeExceeded {
+                    long_slope_pct: f32::NAN,
+                    max_long_slope_pct: robot.max_long_slope_pct,
+                    cross_slope_pct: f32::NAN,
+                    max_cross_slope_pct: robot.max_cross_slope_pct,
+                });
+            }
+            fill_waypoint_z(waypoints, exit_z_m, entry_z_m, total_len, cfg.dem.as_ref());
+            let mut td = 0.0;
+            let mut rd = 0.0;
+            let mut tdur = 0.0;
+            let mut twh = 0.0;
+            let mut ml = 0.0_f64;
+            let mut mc = 0.0_f64;
+            for (idx, win) in waypoints.windows(2).enumerate() {
+                let p0 = win[0];
+                let p1 = win[1];
+                let is_rev = edge_rev.get(idx).copied().unwrap_or(false);
+                let cross_pct = if let Some(grid) = cfg.dem.as_ref() {
+                    let dx = p1[0] - p0[0];
+                    let dy = p1[1] - p0[1];
+                    let horiz = sqrt(dx * dx + dy * dy);
+                    if horiz > 1e-9 {
+                        let (dz_dx, dz_dy) =
+                            grid.sample_gradient(0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1]));
+                        (100.0 * (dz_dx * (-dy / horiz) + dz_dy * (dx / horiz))) as f32
+                    } else {
+                        0.0
+                    }
                 } else {
                     0.0
+                };
+                let speed = if is_rev {
+                    (robot.headland_speed_m_s as f64 / rev_pen) as f32
+                } else {
+                    robot.headland_speed_m_s
+                };
+                let se = evaluate_segment_energy(p0, p1, speed, cross_pct, robot)?;
+                td += se.distance_m;
+                if is_rev {
+                    rd += se.distance_m;
+                    twh += se.energy_wh * rev_pen;
+                } else {
+                    twh += se.energy_wh;
                 }
-            } else {
-                0.0
-            };
-            let speed = if is_rev {
-                (robot.headland_speed_m_s as f64 / rev_pen) as f32
-            } else {
-                robot.headland_speed_m_s
-            };
-            let se = evaluate_segment_energy(p0, p1, speed, cross_pct, robot)?;
-            td += se.distance_m;
-            if is_rev {
-                rd += se.distance_m;
-                twh += se.energy_wh * rev_pen;
-            } else {
-                twh += se.energy_wh;
+                tdur += se.duration_s;
+                let al = fabs(se.long_slope_pct);
+                let ac = fabs(se.cross_slope_pct);
+                if al > ml {
+                    ml = al;
+                }
+                if ac > mc {
+                    mc = ac;
+                }
             }
-            tdur += se.duration_s;
-            let al = fabs(se.long_slope_pct);
-            let ac = fabs(se.cross_slope_pct);
-            if al > ml {
-                ml = al;
-            }
-            if ac > mc {
-                mc = ac;
-            }
-        }
-        (td, rd, tdur, twh, ml, mc)
-    };
+            (td, rd, tdur, twh, ml, mc)
+        };
 
     let mut total_angle = 0.0;
     let mut has_arc = false;
@@ -1232,15 +2114,12 @@ fn evaluate_turn_candidate_into(
     let scrub_wh = headland_scrub_energy_wh(total_angle, max_long.max(max_cross), cfg)
         * if uses_reverse { rev_pen } else { 1.0 };
     total_wh += scrub_wh;
-    // Extra gear-shift dwell for 3-point fishtail reversals.
     if uses_reverse {
         let dwell_s = 3.0 * rev_pen;
         total_dur += dwell_s;
         total_wh += (robot.aux_power_w as f64) * dwell_s / 3600.0;
     }
 
-    // All sampled points lie analytically on circles of radius `r` and straight tangents,
-    // so curvature is exact `1/r` (or `0` for straight-only) for forward-only curves.
     let max_curv = if uses_reverse {
         max_polyline_curvature(waypoints, true)
     } else if has_arc {
@@ -1261,6 +2140,81 @@ fn evaluate_turn_candidate_into(
         max_cross_slope_pct: max_cross as f32,
         uses_reverse,
     })
+}
+
+/// Direct analytic shortest Dubins `LSL`/`RSR` U-turn for anti-parallel row ends with
+/// lateral gap `>= 2 * R_min` (zero family search, zero sorting, exact endpoint matching).
+#[inline(always)]
+fn try_analytic_antiparallel_dubins(
+    exit_pose: Pose2D,
+    entry_pose: Pose2D,
+    r: f64,
+) -> Option<(TurnKind, [MotionSegment; 3])> {
+    // Anti-parallel check using pure angle arithmetic (zero trig calls for `entry_pose`).
+    if fabs(angle_diff(exit_pose.heading_rad + PI, entry_pose.heading_rad)) > 1e-4 {
+        return None;
+    }
+    let tx = cos(exit_pose.heading_rad);
+    let ty = sin(exit_pose.heading_rad);
+    let dx = entry_pose.x_m - exit_pose.x_m;
+    let dy = entry_pose.y_m - exit_pose.y_m;
+    let along = dx * tx + dy * ty;
+    let lat = dx * (-ty) + dy * tx;
+    let abs_lat = fabs(lat);
+    if abs_lat < 2.0 * r - 1e-6 {
+        return None;
+    }
+    let v_lat = (abs_lat - 2.0 * r).max(0.0);
+    let p = sqrt(along * along + v_lat * v_lat);
+    let a1 = if fabs(along) <= 1e-12 {
+        FRAC_PI_2
+    } else {
+        atan2(v_lat, along)
+    };
+    let a2 = PI - a1;
+    if lat >= 0.0 {
+        Some((
+            TurnKind::DubinsLsl,
+            [
+                MotionSegment {
+                    kind: MotionKind::LeftArc,
+                    length_m: a1 * r,
+                    reverse: false,
+                },
+                MotionSegment {
+                    kind: MotionKind::Straight,
+                    length_m: p,
+                    reverse: false,
+                },
+                MotionSegment {
+                    kind: MotionKind::LeftArc,
+                    length_m: a2 * r,
+                    reverse: false,
+                },
+            ],
+        ))
+    } else {
+        Some((
+            TurnKind::DubinsRsr,
+            [
+                MotionSegment {
+                    kind: MotionKind::RightArc,
+                    length_m: a1 * r,
+                    reverse: false,
+                },
+                MotionSegment {
+                    kind: MotionKind::Straight,
+                    length_m: p,
+                    reverse: false,
+                },
+                MotionSegment {
+                    kind: MotionKind::RightArc,
+                    length_m: a2 * r,
+                    reverse: false,
+                },
+            ],
+        ))
+    }
 }
 
 /// Solves a bounded-curvature headland U-turn between an exit pose and an entry pose.
@@ -1306,10 +2260,9 @@ pub(crate) fn plan_headland_turn_checked(
     cfg: &PlannerConfig,
     force_fishtail: bool,
 ) -> Result<HeadlandTurn, PlanError> {
-    let mut arena = Vec::with_capacity(48);
-    let mut scratch_wps = Vec::with_capacity(48);
+    let mut scratch_wps = Vec::new();
     let mut scratch_rev = Vec::new();
-    let (eval, wp_start, wp_end) = plan_headland_turn_arena_checked(
+    let (eval, spec) = plan_headland_turn_spec_checked(
         exit_pose,
         exit_z_m,
         entry_pose,
@@ -1318,20 +2271,69 @@ pub(crate) fn plan_headland_turn_checked(
         robot,
         cfg,
         force_fishtail,
-        &mut arena,
         &mut scratch_wps,
         &mut scratch_rev,
     )?;
-    Ok(headland_turn_from_arena(&eval, &arena[wp_start as usize..wp_end as usize]))
+    Ok(materialize_headland_turn_from_spec(
+        &eval,
+        &spec,
+        exit_pose,
+        exit_z_m,
+        entry_pose,
+        entry_z_m,
+        robot,
+        cfg,
+    ))
 }
 
-/// Converts a [`TurnEval`] and its pre-evaluated arena waypoint slice into a [`HeadlandTurn`]
-/// with zero re-sampling or DEM lookups.
-#[inline]
-pub(crate) fn headland_turn_from_arena(eval: &TurnEval, wps: &[[f64; 3]]) -> HeadlandTurn {
+/// Materializes 3D waypoints for a winning [`TurnEval`] + [`TurnSpec`] once after Prins DP
+/// selects the optimal sortie split (zero re-search, 4-wide relative-`f32` elevation lookup).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn materialize_headland_turn_from_spec(
+    eval: &TurnEval,
+    spec: &TurnSpec,
+    exit_pose: Pose2D,
+    exit_z_m: f64,
+    entry_pose: Pose2D,
+    entry_z_m: f64,
+    robot: &RobotProfile,
+    cfg: &PlannerConfig,
+) -> HeadlandTurn {
+    let step_m = (cfg.arc_sample_step_m as f64).clamp(0.1, 2.0);
+    let mut waypoints = Vec::new();
+    if spec.is_skid_steer {
+        let dist = dist_2d([exit_pose.x_m, exit_pose.y_m], [entry_pose.x_m, entry_pose.y_m]);
+        let n = if dist > 1e-6 {
+            (ceil(dist / step_m) as usize).max(1)
+        } else {
+            1
+        };
+        waypoints.reserve(n + 1);
+        for k in 0..=n {
+            let t = (k as f64) / (n as f64);
+            let x = exit_pose.x_m + t * (entry_pose.x_m - exit_pose.x_m);
+            let y = exit_pose.y_m + t * (entry_pose.y_m - exit_pose.y_m);
+            waypoints.push([x, y, t * dist]);
+        }
+        fill_waypoint_z(&mut waypoints, exit_z_m, entry_z_m, dist, cfg.dem.as_ref());
+    } else {
+        let r = robot.min_turn_radius_m as f64;
+        let mut dummy_rev = Vec::new();
+        let (total_len, _) = sample_motion_segments_xy_into(
+            exit_pose,
+            &spec.segs,
+            r,
+            step_m,
+            turn_arc_cap_rad(cfg),
+            false,
+            &mut waypoints,
+            &mut dummy_rev,
+        );
+        fill_waypoint_z(&mut waypoints, exit_z_m, entry_z_m, total_len, cfg.dem.as_ref());
+    }
     HeadlandTurn {
         kind: eval.kind,
-        waypoints: wps.to_vec(),
+        waypoints,
         distance_m: eval.distance_m,
         reverse_distance_m: eval.reverse_distance_m,
         duration_s: eval.duration_s,
@@ -1344,12 +2346,12 @@ pub(crate) fn headland_turn_from_arena(eval: &TurnEval, wps: &[[f64; 3]]) -> Hea
     }
 }
 
-/// Evaluates the optimal headland turn into reusable scratch buffers and appends only the
-/// winning turn's already-sampled `[x, y, z]` waypoints to `arena`, returning
-/// `(TurnEval, wp_start, wp_end)`. Eliminates per-turn `Vec` allocations during Prins DP AND
-/// avoids re-sampling/DEM-evaluating winning turns on reconstruction.
+/// Evaluates the optimal headland turn purely in scalar/register state without writing to a
+/// waypoint arena, returning `(TurnEval, TurnSpec)` (`Copy`, zero heap allocations on
+/// rectangular headlands). Call [`materialize_headland_turn_from_spec`] only for winning turns.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn plan_headland_turn_arena_checked(
+#[inline(always)]
+pub(crate) fn plan_headland_turn_spec_checked(
     exit_pose: Pose2D,
     exit_z_m: f64,
     entry_pose: Pose2D,
@@ -1358,10 +2360,9 @@ pub(crate) fn plan_headland_turn_arena_checked(
     robot: &RobotProfile,
     cfg: &PlannerConfig,
     force_fishtail: bool,
-    arena: &mut Vec<[f64; 3]>,
     scratch_wps: &mut Vec<[f64; 3]>,
     scratch_rev: &mut Vec<bool>,
-) -> Result<(TurnEval, u32, u32), PlanError> {
+) -> Result<(TurnEval, TurnSpec), PlanError> {
     let d_exit = checker.signed_distance([exit_pose.x_m, exit_pose.y_m]);
     let d_entry = checker.signed_distance([entry_pose.x_m, entry_pose.y_m]);
     if d_exit < -1e-6 || d_entry < -1e-6 {
@@ -1389,15 +2390,52 @@ pub(crate) fn plan_headland_turn_arena_checked(
             cfg,
             scratch_wps,
         )?;
-        let s = arena.len() as u32;
-        arena.extend_from_slice(scratch_wps);
-        return Ok((eval, s, arena.len() as u32));
+        return Ok((
+            eval,
+            TurnSpec {
+                segs: [EMPTY_SEG; 3],
+                is_skid_steer: true,
+            },
+        ));
     }
 
-    let mut best_forward: Option<(TurnEval, u32, u32)> = None;
-    let mut best_reverse: Option<(TurnEval, u32, u32)> = None;
-    let mut saw_hazard: Option<SegmentHazard> = None;
     let max_curv_limit = 1.0 / r + 1e-5;
+
+    // Fast path: direct analytic anti-parallel Dubins LSL/RSR (`total_angle == PI`, globally
+    // shortest CSC path) when `|lat_gap| >= 2 * R_min` — skips all 4-family Dubins algebra/sorting.
+    if !force_fishtail {
+        if let Some((kind, segs)) = try_analytic_antiparallel_dubins(exit_pose, entry_pose, r) {
+            if let Ok(turn) = evaluate_turn_candidate_scalar(
+                kind,
+                exit_pose,
+                entry_pose,
+                exit_z_m,
+                entry_z_m,
+                segs,
+                false,
+                checker,
+                req_clearance,
+                robot,
+                cfg,
+                scratch_wps,
+                scratch_rev,
+            ) {
+                if (turn.max_curvature_inv_m as f64) <= max_curv_limit {
+                    return Ok((
+                        turn,
+                        TurnSpec {
+                            segs,
+                            is_skid_steer: false,
+                        },
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut best_forward: Option<(TurnEval, TurnSpec)> = None;
+    let mut best_reverse: Option<(TurnEval, TurnSpec)> = None;
+    let mut saw_hazard: Option<SegmentHazard> = None;
     let chord_gap = dist_2d([exit_pose.x_m, exit_pose.y_m], [entry_pose.x_m, entry_pose.y_m]);
 
     let family_order: [u8; 3] = if force_fishtail {
@@ -1429,13 +2467,13 @@ pub(crate) fn plan_headland_turn_arena_checked(
         for clearance in [req_clearance, 0.0_f64] {
             for &(kind, segs) in group.iter() {
                 let cand_len = segs[0].length_m + segs[1].length_m + segs[2].length_m;
-                if let Some((ref cur_best, _, _)) = best_forward {
+                if let Some((ref cur_best, _)) = best_forward {
                     if !force_fishtail && cand_len > (cur_best.distance_m as f64) * 1.25 + 0.5 {
                         break;
                     }
                 }
                 if force_fishtail {
-                    if let Some((ref cur_best, _, _)) = best_reverse {
+                    if let Some((ref cur_best, _)) = best_reverse {
                         if cand_len > (cur_best.distance_m as f64) * 1.25 + 0.5 {
                             break;
                         }
@@ -1451,7 +2489,7 @@ pub(crate) fn plan_headland_turn_arena_checked(
                 if total_ang > 1.9 * TAU {
                     continue;
                 }
-                match evaluate_turn_candidate_into(
+                match evaluate_turn_candidate_scalar(
                     kind,
                     exit_pose,
                     entry_pose,
@@ -1477,7 +2515,7 @@ pub(crate) fn plan_headland_turn_arena_checked(
                         };
                         let better = match slot {
                             None => true,
-                            Some((cur, _, _)) => {
+                            Some((cur, _)) => {
                                 let score_new =
                                     turn.energy_wh as f64 + 0.002 * (turn.distance_m as f64);
                                 let score_cur =
@@ -1486,10 +2524,13 @@ pub(crate) fn plan_headland_turn_arena_checked(
                             }
                         };
                         if better {
-                            let wp_s = arena.len() as u32;
-                            arena.extend_from_slice(scratch_wps);
-                            let wp_e = arena.len() as u32;
-                            *slot = Some((turn, wp_s, wp_e));
+                            *slot = Some((
+                                turn,
+                                TurnSpec {
+                                    segs,
+                                    is_skid_steer: false,
+                                },
+                            ));
                         }
                     }
                     Err(h) => {
@@ -1704,8 +2745,9 @@ impl BiLegEval {
 }
 
 /// Evaluates BOTH `a -> b` (`wh_fwd`) and `b -> a` (`wh_rev`) along one straight headland leg
-/// in a single 4-wide SoA DEM + terramechanics pass.
+/// in a single 4-wide relative-`f32` SIMD DEM + terramechanics pass with `f64` totals.
 #[allow(clippy::too_many_arguments)]
+#[inline(always)]
 fn eval_single_leg_both_dirs(
     a: [f64; 2],
     z_a: f64,
@@ -1720,89 +2762,128 @@ fn eval_single_leg_both_dirs(
         return Ok(BiLegEval::zero());
     }
 
-    let mass = robot.mass_kg as f64;
-    let c_rr = robot.rolling_coeff as f64;
-    let v = (robot.headland_speed_m_s as f64).max(1e-6);
-    let inv_v = 1.0 / v;
-    let inv_drive = 1.0 / (robot.drive_efficiency as f64);
-    let regen = robot.regen_efficiency as f64;
-    let aux = robot.aux_power_w as f64;
-    let max_long_lim = (robot.max_long_slope_pct as f64) + 1e-6;
-    let max_cross_lim = (robot.max_cross_slope_pct as f64) + 1e-6;
-    let mg_v = mass * crate::types::GRAVITY_M_S2 * v;
-    let inv_3600 = 1.0 / 3600.0;
+    let c_rr = robot.rolling_coeff;
+    let v = robot.headland_speed_m_s.max(1e-6);
+    let inv_v = 1.0_f32 / v;
+    let inv_drive = 1.0_f32 / robot.drive_efficiency;
+    let regen = robot.regen_efficiency;
+    let aux = robot.aux_power_w;
+    let max_long_lim = robot.max_long_slope_pct + 1e-5;
+    let max_cross_lim = robot.max_cross_slope_pct + 1e-5;
+    let mg_v = robot.mass_kg * (crate::types::GRAVITY_M_S2 as f32) * v;
+    let inv_3600 = 1.0_f32 / 3600.0;
 
     let n = if dem.is_some() {
         (ceil(d / step_m) as usize).max(1)
     } else {
         1
     };
-    let ux = (b[0] - a[0]) / d;
-    let uy = (b[1] - a[1]) / d;
-    let ds_horiz = d / (n as f64);
-    let inv_ds_horiz = 1.0 / ds_horiz;
+    let ux = ((b[0] - a[0]) / d) as f32;
+    let uy = ((b[1] - a[1]) / d) as f32;
+    let ds_horiz = (d / (n as f64)) as f32;
+    let inv_ds_horiz = 1.0_f32 / ds_horiz;
     let ds_h2 = ds_horiz * ds_horiz;
-    let dx_step = (b[0] - a[0]) / (n as f64);
-    let dy_step = (b[1] - a[1]) / (n as f64);
+    let dx_step = ((b[0] - a[0]) / (n as f64)) as f32;
+    let dy_step = ((b[1] - a[1]) / (n as f64)) as f32;
 
-    let mut total_dist = 0.0;
-    let mut total_dur = 0.0;
-    let mut total_fwd_wh = 0.0;
-    let mut total_rev_wh = 0.0;
-    let mut max_long = 0.0_f64;
-    let mut max_cross = 0.0_f64;
+    let mut total_dist = 0.0_f64;
+    let mut total_dur = 0.0_f64;
+    let mut total_fwd_wh = 0.0_f64;
+    let mut total_rev_wh = 0.0_f64;
+    let mut max_long = 0.0_f32;
+    let mut max_cross = 0.0_f32;
 
-    let mut prev_z = z_a;
+    let (oe, on) = dem.map_or((a[0], a[1]), |g| (g.origin_east_m, g.origin_north_m));
+    let ax_rel = (a[0] - oe) as f32;
+    let ay_rel = (a[1] - on) as f32;
+    let ez_a = z_a as f32;
+    let ez_b = z_b as f32;
+
+    let mut prev_z = ez_a;
     let mut prev_grad = if let Some(grid) = dem {
-        let (_, gx, gy) = grid.sample_elev_and_grad(a[0], a[1]);
+        let (_, gx, gy) = grid.sample_elev_and_grad_f32(ax_rel, ay_rel);
         (gx, gy)
     } else {
-        (0.0, 0.0)
+        (0.0_f32, 0.0_f32)
     };
 
     let mut k = 1usize;
     if let Some(grid) = dem {
-        while k + 3 <= n {
-            let mut xs = [0.0_f64; 4];
-            let mut ys = [0.0_f64; 4];
-            for lane in 0..4 {
-                let kf = (k + lane) as f64;
-                xs[lane] = a[0] + kf * dx_step;
-                ys[lane] = a[1] + kf * dy_step;
+        // 8-wide relative-`f32` main loop (single 256-bit `ymm` vector under AVX2 dispatch).
+        while k + 7 <= n {
+            let kf0 = k as f32;
+            let xs = [
+                ax_rel + kf0 * dx_step,
+                ax_rel + (kf0 + 1.0) * dx_step,
+                ax_rel + (kf0 + 2.0) * dx_step,
+                ax_rel + (kf0 + 3.0) * dx_step,
+                ax_rel + (kf0 + 4.0) * dx_step,
+                ax_rel + (kf0 + 5.0) * dx_step,
+                ax_rel + (kf0 + 6.0) * dx_step,
+                ax_rel + (kf0 + 7.0) * dx_step,
+            ];
+            let ys = [
+                ay_rel + kf0 * dy_step,
+                ay_rel + (kf0 + 1.0) * dy_step,
+                ay_rel + (kf0 + 2.0) * dy_step,
+                ay_rel + (kf0 + 3.0) * dy_step,
+                ay_rel + (kf0 + 4.0) * dy_step,
+                ay_rel + (kf0 + 5.0) * dy_step,
+                ay_rel + (kf0 + 6.0) * dy_step,
+                ay_rel + (kf0 + 7.0) * dy_step,
+            ];
+            let (mut zs, gxs, gys) = grid.sample_elev_and_grad_x8_f32(xs, ys);
+            if k + 7 == n {
+                zs[7] = ez_b;
             }
-            let (mut zs, gxs, gys) = grid.sample_elev_and_grad_x4(xs, ys);
-            if k + 3 == n {
-                zs[3] = z_b;
-            }
-            let z_prevs = [prev_z, zs[0], zs[1], zs[2]];
-            let gx_prevs = [prev_grad.0, gxs[0], gxs[1], gxs[2]];
-            let gy_prevs = [prev_grad.1, gys[0], gys[1], gys[2]];
-            let mut dzs = [0.0_f64; 4];
-            let mut ds2 = [0.0_f64; 4];
-            for lane in 0..4 {
+            let z_prevs = [
+                prev_z, zs[0], zs[1], zs[2], zs[3], zs[4], zs[5], zs[6],
+            ];
+            let gx_prevs = [
+                prev_grad.0,
+                gxs[0],
+                gxs[1],
+                gxs[2],
+                gxs[3],
+                gxs[4],
+                gxs[5],
+                gxs[6],
+            ];
+            let gy_prevs = [
+                prev_grad.1,
+                gys[0],
+                gys[1],
+                gys[2],
+                gys[3],
+                gys[4],
+                gys[5],
+                gys[6],
+            ];
+            let mut dzs = [0.0_f32; 8];
+            let mut ds2 = [0.0_f32; 8];
+            for lane in 0..8 {
                 let dz = zs[lane] - z_prevs[lane];
                 dzs[lane] = dz;
                 ds2[lane] = ds_h2 + dz * dz;
             }
-            let dss = sqrt_x4(ds2);
-            for lane in 0..4 {
+            let dss = sqrt_x8_f32(ds2);
+            let mut flag = false;
+            let mut l_fwd = [0.0_f32; 8];
+            let mut l_rev = [0.0_f32; 8];
+            let mut l_al = [0.0_f32; 8];
+            let mut l_ac = [0.0_f32; 8];
+            for lane in 0..8 {
                 let dz = dzs[lane];
-                let long_pct = 100.0 * dz * inv_ds_horiz;
-                let gx = 0.5 * (gx_prevs[lane] + gxs[lane]);
-                let gy = 0.5 * (gy_prevs[lane] + gys[lane]);
-                let cross_pct = 100.0 * (gx * (-uy) + gy * ux);
-                let abs_long = fabs(long_pct);
-                let abs_cross = fabs(cross_pct);
-                if abs_long > max_long_lim || abs_cross > max_cross_lim {
-                    return Err(SegmentHazard::SlopeExceeded {
-                        long_slope_pct: long_pct as f32,
-                        max_long_slope_pct: robot.max_long_slope_pct,
-                        cross_slope_pct: cross_pct as f32,
-                        max_cross_slope_pct: robot.max_cross_slope_pct,
-                    });
-                }
+                let long_pct = 100.0_f32 * dz * inv_ds_horiz;
+                let gx = 0.5_f32 * (gx_prevs[lane] + gxs[lane]);
+                let gy = 0.5_f32 * (gy_prevs[lane] + gys[lane]);
+                let cross_pct = 100.0_f32 * (gx * (-uy) + gy * ux);
+                let abs_long = fabs_f32(long_pct);
+                let abs_cross = fabs_f32(cross_pct);
+                let ok = (abs_long <= max_long_lim) & (abs_cross <= max_cross_lim);
+                flag |= !ok;
                 let ds = dss[lane];
-                let inv_ds = 1.0 / ds;
+                let inv_ds = 1.0_f32 / ds;
                 let roll_t = c_rr * (ds_horiz * inv_ds);
                 let grade_t = dz * inv_ds;
                 let p_fwd = mg_v * (roll_t + grade_t);
@@ -1817,18 +2898,150 @@ fn eval_single_leg_both_dirs(
                 } else {
                     p_rev * regen
                 };
-                let dur = ds * inv_v;
-                let dur_h = dur * inv_3600;
-                total_dist += ds;
-                total_dur += dur;
-                total_fwd_wh += (pd_fwd + aux).max(0.0) * dur_h;
-                total_rev_wh += (pd_rev + aux).max(0.0) * dur_h;
-                if abs_long > max_long {
-                    max_long = abs_long;
+                let dur_h = ds * inv_v * inv_3600;
+                l_fwd[lane] = (pd_fwd + aux).max(0.0) * dur_h;
+                l_rev[lane] = (pd_rev + aux).max(0.0) * dur_h;
+                l_al[lane] = abs_long;
+                l_ac[lane] = abs_cross;
+            }
+            if flag {
+                for lane in 0..8 {
+                    let long_pct = 100.0_f32 * dzs[lane] * inv_ds_horiz;
+                    let gx = 0.5_f32 * (gx_prevs[lane] + gxs[lane]);
+                    let gy = 0.5_f32 * (gy_prevs[lane] + gys[lane]);
+                    let cross_pct = 100.0_f32 * (gx * (-uy) + gy * ux);
+                    if fabs_f32(long_pct) > max_long_lim || fabs_f32(cross_pct) > max_cross_lim {
+                        return Err(SegmentHazard::SlopeExceeded {
+                            long_slope_pct: long_pct,
+                            max_long_slope_pct: robot.max_long_slope_pct,
+                            cross_slope_pct: cross_pct,
+                            max_cross_slope_pct: robot.max_cross_slope_pct,
+                        });
+                    }
                 }
-                if abs_cross > max_cross {
-                    max_cross = abs_cross;
+            }
+            let s_sum = ((dss[0] + dss[1]) + (dss[2] + dss[3]))
+                + ((dss[4] + dss[5]) + (dss[6] + dss[7]));
+            let f_sum = ((l_fwd[0] + l_fwd[1]) + (l_fwd[2] + l_fwd[3]))
+                + ((l_fwd[4] + l_fwd[5]) + (l_fwd[6] + l_fwd[7]));
+            let r_sum = ((l_rev[0] + l_rev[1]) + (l_rev[2] + l_rev[3]))
+                + ((l_rev[4] + l_rev[5]) + (l_rev[6] + l_rev[7]));
+            total_dist += s_sum as f64;
+            total_dur += (s_sum * inv_v) as f64;
+            total_fwd_wh += f_sum as f64;
+            total_rev_wh += r_sum as f64;
+            let ml = l_al[0]
+                .max(l_al[1])
+                .max(l_al[2].max(l_al[3]))
+                .max(l_al[4].max(l_al[5]).max(l_al[6].max(l_al[7])));
+            let mc = l_ac[0]
+                .max(l_ac[1])
+                .max(l_ac[2].max(l_ac[3]))
+                .max(l_ac[4].max(l_ac[5]).max(l_ac[6].max(l_ac[7])));
+            if ml > max_long {
+                max_long = ml;
+            }
+            if mc > max_cross {
+                max_cross = mc;
+            }
+            prev_z = zs[7];
+            prev_grad = (gxs[7], gys[7]);
+            k += 8;
+        }
+        while k + 3 <= n {
+            let kf0 = k as f32;
+            let xs = [
+                ax_rel + kf0 * dx_step,
+                ax_rel + (kf0 + 1.0) * dx_step,
+                ax_rel + (kf0 + 2.0) * dx_step,
+                ax_rel + (kf0 + 3.0) * dx_step,
+            ];
+            let ys = [
+                ay_rel + kf0 * dy_step,
+                ay_rel + (kf0 + 1.0) * dy_step,
+                ay_rel + (kf0 + 2.0) * dy_step,
+                ay_rel + (kf0 + 3.0) * dy_step,
+            ];
+            let (mut zs, gxs, gys) = grid.sample_elev_and_grad_x4_f32(xs, ys);
+            if k + 3 == n {
+                zs[3] = ez_b;
+            }
+            let z_prevs = [prev_z, zs[0], zs[1], zs[2]];
+            let gx_prevs = [prev_grad.0, gxs[0], gxs[1], gxs[2]];
+            let gy_prevs = [prev_grad.1, gys[0], gys[1], gys[2]];
+            let mut dzs = [0.0_f32; 4];
+            let mut ds2 = [0.0_f32; 4];
+            for lane in 0..4 {
+                let dz = zs[lane] - z_prevs[lane];
+                dzs[lane] = dz;
+                ds2[lane] = ds_h2 + dz * dz;
+            }
+            let dss = sqrt_x4_f32(ds2);
+            let mut flag = false;
+            let mut l_fwd = [0.0_f32; 4];
+            let mut l_rev = [0.0_f32; 4];
+            let mut l_al = [0.0_f32; 4];
+            let mut l_ac = [0.0_f32; 4];
+            for lane in 0..4 {
+                let dz = dzs[lane];
+                let long_pct = 100.0_f32 * dz * inv_ds_horiz;
+                let gx = 0.5_f32 * (gx_prevs[lane] + gxs[lane]);
+                let gy = 0.5_f32 * (gy_prevs[lane] + gys[lane]);
+                let cross_pct = 100.0_f32 * (gx * (-uy) + gy * ux);
+                let abs_long = fabs_f32(long_pct);
+                let abs_cross = fabs_f32(cross_pct);
+                let ok = (abs_long <= max_long_lim) & (abs_cross <= max_cross_lim);
+                flag |= !ok;
+                let ds = dss[lane];
+                let inv_ds = 1.0_f32 / ds;
+                let roll_t = c_rr * (ds_horiz * inv_ds);
+                let grade_t = dz * inv_ds;
+                let p_fwd = mg_v * (roll_t + grade_t);
+                let p_rev = mg_v * (roll_t - grade_t);
+                let pd_fwd = if p_fwd >= 0.0 {
+                    p_fwd * inv_drive
+                } else {
+                    p_fwd * regen
+                };
+                let pd_rev = if p_rev >= 0.0 {
+                    p_rev * inv_drive
+                } else {
+                    p_rev * regen
+                };
+                let dur_h = ds * inv_v * inv_3600;
+                l_fwd[lane] = (pd_fwd + aux).max(0.0) * dur_h;
+                l_rev[lane] = (pd_rev + aux).max(0.0) * dur_h;
+                l_al[lane] = abs_long;
+                l_ac[lane] = abs_cross;
+            }
+            if flag {
+                for lane in 0..4 {
+                    let long_pct = 100.0_f32 * dzs[lane] * inv_ds_horiz;
+                    let gx = 0.5_f32 * (gx_prevs[lane] + gxs[lane]);
+                    let gy = 0.5_f32 * (gy_prevs[lane] + gys[lane]);
+                    let cross_pct = 100.0_f32 * (gx * (-uy) + gy * ux);
+                    if fabs_f32(long_pct) > max_long_lim || fabs_f32(cross_pct) > max_cross_lim {
+                        return Err(SegmentHazard::SlopeExceeded {
+                            long_slope_pct: long_pct,
+                            max_long_slope_pct: robot.max_long_slope_pct,
+                            cross_slope_pct: cross_pct,
+                            max_cross_slope_pct: robot.max_cross_slope_pct,
+                        });
+                    }
                 }
+            }
+            let s_sum = (dss[0] + dss[1]) + (dss[2] + dss[3]);
+            total_dist += s_sum as f64;
+            total_dur += (s_sum * inv_v) as f64;
+            total_fwd_wh += ((l_fwd[0] + l_fwd[1]) + (l_fwd[2] + l_fwd[3])) as f64;
+            total_rev_wh += ((l_rev[0] + l_rev[1]) + (l_rev[2] + l_rev[3])) as f64;
+            let ml = l_al[0].max(l_al[1]).max(l_al[2].max(l_al[3]));
+            let mc = l_ac[0].max(l_ac[1]).max(l_ac[2].max(l_ac[3]));
+            if ml > max_long {
+                max_long = ml;
+            }
+            if mc > max_cross {
+                max_cross = mc;
             }
             prev_z = zs[3];
             prev_grad = (gxs[3], gys[3]);
@@ -1837,42 +3050,43 @@ fn eval_single_leg_both_dirs(
     }
 
     while k <= n {
-        let x = a[0] + (k as f64) * dx_step;
-        let y = a[1] + (k as f64) * dy_step;
+        let kf = k as f32;
+        let x = ax_rel + kf * dx_step;
+        let y = ay_rel + kf * dy_step;
         let is_final = k == n;
         let (z, cur_grad) = if let Some(grid) = dem {
-            let (gz, gx, gy) = grid.sample_elev_and_grad(x, y);
-            (if is_final { z_b } else { gz }, (gx, gy))
+            let (gz, gx, gy) = grid.sample_elev_and_grad_f32(x, y);
+            (if is_final { ez_b } else { gz }, (gx, gy))
         } else {
             let lz = if is_final {
-                z_b
+                ez_b
             } else {
-                z_a + ((k as f64) / (n as f64)) * (z_b - z_a)
+                ez_a + (kf / (n as f32)) * (ez_b - ez_a)
             };
-            (lz, (0.0, 0.0))
+            (lz, (0.0_f32, 0.0_f32))
         };
 
         let dz = z - prev_z;
-        let long_pct = 100.0 * dz * inv_ds_horiz;
+        let long_pct = 100.0_f32 * dz * inv_ds_horiz;
         let cross_pct = if dem.is_some() {
-            let gx = 0.5 * (prev_grad.0 + cur_grad.0);
-            let gy = 0.5 * (prev_grad.1 + cur_grad.1);
-            100.0 * (gx * (-uy) + gy * ux)
+            let gx = 0.5_f32 * (prev_grad.0 + cur_grad.0);
+            let gy = 0.5_f32 * (prev_grad.1 + cur_grad.1);
+            100.0_f32 * (gx * (-uy) + gy * ux)
         } else {
             0.0
         };
-        let abs_long = fabs(long_pct);
-        let abs_cross = fabs(cross_pct);
+        let abs_long = fabs_f32(long_pct);
+        let abs_cross = fabs_f32(cross_pct);
         if abs_long > max_long_lim || abs_cross > max_cross_lim {
             return Err(SegmentHazard::SlopeExceeded {
-                long_slope_pct: long_pct as f32,
+                long_slope_pct: long_pct,
                 max_long_slope_pct: robot.max_long_slope_pct,
-                cross_slope_pct: cross_pct as f32,
+                cross_slope_pct: cross_pct,
                 max_cross_slope_pct: robot.max_cross_slope_pct,
             });
         }
-        let ds = sqrt(ds_h2 + dz * dz);
-        let inv_ds = 1.0 / ds;
+        let ds = sqrt_f32(ds_h2 + dz * dz);
+        let inv_ds = 1.0_f32 / ds;
         let roll_t = c_rr * (ds_horiz * inv_ds);
         let grade_t = dz * inv_ds;
         let p_fwd = mg_v * (roll_t + grade_t);
@@ -1889,10 +3103,10 @@ fn eval_single_leg_both_dirs(
         };
         let dur = ds * inv_v;
         let dur_h = dur * inv_3600;
-        total_dist += ds;
-        total_dur += dur;
-        total_fwd_wh += (pd_fwd + aux).max(0.0) * dur_h;
-        total_rev_wh += (pd_rev + aux).max(0.0) * dur_h;
+        total_dist += ds as f64;
+        total_dur += dur as f64;
+        total_fwd_wh += ((pd_fwd + aux).max(0.0) * dur_h) as f64;
+        total_rev_wh += ((pd_rev + aux).max(0.0) * dur_h) as f64;
         if abs_long > max_long {
             max_long = abs_long;
         }
@@ -1909,8 +3123,8 @@ fn eval_single_leg_both_dirs(
         dur: total_dur,
         wh_fwd: total_fwd_wh,
         wh_rev: total_rev_wh,
-        max_long,
-        max_cross,
+        max_long: max_long as f64,
+        max_cross: max_cross as f64,
     })
 }
 
@@ -1928,6 +3142,7 @@ fn corners_bend_angle(corners: &[[f64; 2]]) -> f64 {
 }
 
 /// Evaluates BOTH directions of a multi-corner headland path in a single pass.
+#[inline(always)]
 fn eval_corner_path_both_dirs(
     corners: &[[f64; 2]],
     z_start: f64,
@@ -2015,6 +3230,7 @@ impl DockTransitCache {
         }
     }
 
+#[inline(always)]
     fn get_or_eval_prefix(
         &mut self,
         corridor_kind: u8,
@@ -2071,6 +3287,7 @@ impl DockTransitCache {
 
     /// Evaluates BOTH `(dock -> row_pt, row_pt -> dock)` transits in a single fused pass,
     /// reusing precomputed shared perimeter corridor legs.
+#[inline(always)]
     pub(crate) fn eval_dock_transit_pair(
         &mut self,
         row_pt: [f64; 3],

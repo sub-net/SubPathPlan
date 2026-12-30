@@ -20,7 +20,13 @@ default = ["libm"]
 std = []
 libm = ["dep:libm"]
 serde = ["dep:serde"]
+# Runtime CPU dispatch (AVX2+FMA / SSE2 on x86-64, NEON on aarch64) for the hot kernels.
+simd = ["std", "dep:pulp"]
+# Multi-core `plan_missions_batch` and large-field (>= 256 rows) task/turn evaluation.
+parallel = ["std", "dep:rayon"]
 
 [dependencies]
 libm = { version = "0.2", optional = true }
 serde = { version = "1", default-features = false, features = ["alloc", "derive"], optional = true }
+pulp = { version = "0.22", default-features = false, features = ["std", "x86-v3"], optional = true }
+rayon = { version = "1.10", optional = true }

@@ -86,69 +86,174 @@ impl DemGrid {
         (dz_dx, dz_dy)
     }
 
-    /// Evaluates elevation `z_up_m` and gradient `(dz_dx, dz_dy)` in a single cell lookup.
-    #[inline]
-    pub(crate) fn sample_elev_and_grad(&self, east_m: f64, north_m: f64) -> (f64, f64, f64) {
-        let (c0, r0, fu, fv) = self.cell_and_frac(east_m, north_m);
-        let row0 = r0 * self.cols + c0;
-        let row1 = row0 + self.cols;
-        let z00 = self.elevations_m[row0] as f64;
-        let z10 = self.elevations_m[row0 + 1] as f64;
-        let z01 = self.elevations_m[row1] as f64;
-        let z11 = self.elevations_m[row1 + 1] as f64;
-        let z0 = z00 + fu * (z10 - z00);
-        let z1 = z01 + fu * (z11 - z01);
-        let z = z0 + fv * (z1 - z0);
-        let inv_cell = 1.0 / self.cell_size_m;
-        let dz_dx = ((1.0 - fv) * (z10 - z00) + fv * (z11 - z01)) * inv_cell;
-        let dz_dy = ((1.0 - fu) * (z01 - z00) + fu * (z11 - z10)) * inv_cell;
-        (z, dz_dx, dz_dy)
-    }
-
-    /// 4-wide SoA batch elevation + gradient sampling for LLVM auto-vectorization.
-    #[inline]
-    pub(crate) fn sample_elev_and_grad_x4(
+    /// 4-wide SoA batch elevation + gradient sampling in relative `f32` coordinates
+    /// (`rel_e = (east - origin_east_m) as f32`, `rel_n = (north - origin_north_m) as f32`).
+    ///
+    /// Keeps all bilinear arithmetic in 4-wide `f32` (single SSE2 `xmm` / NEON / WASM128 vector,
+    /// zero `f32 -> f64` elevation casts, branchless `max/min` clamping) while preserving
+    /// precision for large ENU offsets via the caller's `f64` origin subtraction.
+    #[inline(always)]
+    #[allow(clippy::manual_clamp)] // Branchless max/min vectorizes cleanly without clamp()'s panic check.
+    pub(crate) fn sample_elev_and_grad_x4_f32(
         &self,
-        east: [f64; 4],
-        north: [f64; 4],
-    ) -> ([f64; 4], [f64; 4], [f64; 4]) {
-        let max_c = (self.cols - 1) as f64;
-        let max_r = (self.rows - 1) as f64;
+        rel_e: [f32; 4],
+        rel_n: [f32; 4],
+    ) -> ([f32; 4], [f32; 4], [f32; 4]) {
+        let max_c = (self.cols - 1) as f32;
+        let max_r = (self.rows - 1) as f32;
         let max_c0 = self.cols - 2;
         let max_r0 = self.rows - 2;
-        let inv_cell = 1.0 / self.cell_size_m;
-        let oe = self.origin_east_m;
-        let on = self.origin_north_m;
+        let inv_cell = (1.0 / self.cell_size_m) as f32;
         let cols = self.cols;
         let elev = &self.elevations_m;
 
-        let mut fu = [0.0_f64; 4];
-        let mut fv = [0.0_f64; 4];
-        let mut z00 = [0.0_f64; 4];
-        let mut z10 = [0.0_f64; 4];
-        let mut z01 = [0.0_f64; 4];
-        let mut z11 = [0.0_f64; 4];
+        let mut fu = [0.0_f32; 4];
+        let mut fv = [0.0_f32; 4];
+        let mut z00 = [0.0_f32; 4];
+        let mut z10 = [0.0_f32; 4];
+        let mut z01 = [0.0_f32; 4];
+        let mut z11 = [0.0_f32; 4];
 
         for lane in 0..4 {
-            let u = ((east[lane] - oe) * inv_cell).clamp(0.0, max_c);
-            let v = ((north[lane] - on) * inv_cell).clamp(0.0, max_r);
+            let u = (rel_e[lane] * inv_cell).max(0.0).min(max_c);
+            let v = (rel_n[lane] * inv_cell).max(0.0).min(max_r);
             let c0 = ((u as u32) as usize).min(max_c0);
             let r0 = ((v as u32) as usize).min(max_r0);
-            fu[lane] = (u - c0 as f64).clamp(0.0, 1.0);
-            fv[lane] = (v - r0 as f64).clamp(0.0, 1.0);
+            fu[lane] = (u - c0 as f32).max(0.0).min(1.0);
+            fv[lane] = (v - r0 as f32).max(0.0).min(1.0);
             let idx0 = r0 * cols + c0;
             let idx1 = idx0 + cols;
             let lo = &elev[idx0..idx0 + 2];
             let hi = &elev[idx1..idx1 + 2];
-            z00[lane] = lo[0] as f64;
-            z10[lane] = lo[1] as f64;
-            z01[lane] = hi[0] as f64;
-            z11[lane] = hi[1] as f64;
+            z00[lane] = lo[0];
+            z10[lane] = lo[1];
+            z01[lane] = hi[0];
+            z11[lane] = hi[1];
         }
 
-        let mut z = [0.0_f64; 4];
-        let mut gx = [0.0_f64; 4];
-        let mut gy = [0.0_f64; 4];
+        let mut z = [0.0_f32; 4];
+        let mut gx = [0.0_f32; 4];
+        let mut gy = [0.0_f32; 4];
+        for lane in 0..4 {
+            let a = z00[lane];
+            let b = z10[lane];
+            let c = z01[lane];
+            let d = z11[lane];
+            let u = fu[lane];
+            let v = fv[lane];
+            let ba = b - a;
+            let dc = d - c;
+            let z_lo = a + u * ba;
+            let z_hi = c + u * dc;
+            z[lane] = z_lo + v * (z_hi - z_lo);
+            gx[lane] = ((1.0 - v) * ba + v * dc) * inv_cell;
+            gy[lane] = ((1.0 - u) * (c - a) + u * (d - b)) * inv_cell;
+        }
+        (z, gx, gy)
+    }
+
+    /// 8-wide SoA batch elevation + gradient sampling in relative `f32` coordinates.
+    ///
+    /// Fills a full 256-bit `ymm` register under runtime AVX2 (`simd` feature) and splits cleanly
+    /// into two pipelined 128-bit `xmm` lanes on baseline SSE2.
+    #[inline(always)]
+    #[allow(clippy::manual_clamp)] // Branchless max/min vectorizes cleanly without clamp()'s panic check.
+    pub(crate) fn sample_elev_and_grad_x8_f32(
+        &self,
+        rel_e: [f32; 8],
+        rel_n: [f32; 8],
+    ) -> ([f32; 8], [f32; 8], [f32; 8]) {
+        let max_c = (self.cols - 1) as f32;
+        let max_r = (self.rows - 1) as f32;
+        let max_c0 = self.cols - 2;
+        let max_r0 = self.rows - 2;
+        let inv_cell = (1.0 / self.cell_size_m) as f32;
+        let cols = self.cols;
+        let elev = &self.elevations_m;
+
+        let mut fu = [0.0_f32; 8];
+        let mut fv = [0.0_f32; 8];
+        let mut z00 = [0.0_f32; 8];
+        let mut z10 = [0.0_f32; 8];
+        let mut z01 = [0.0_f32; 8];
+        let mut z11 = [0.0_f32; 8];
+
+        for lane in 0..8 {
+            let u = (rel_e[lane] * inv_cell).max(0.0).min(max_c);
+            let v = (rel_n[lane] * inv_cell).max(0.0).min(max_r);
+            let c0 = ((u as u32) as usize).min(max_c0);
+            let r0 = ((v as u32) as usize).min(max_r0);
+            fu[lane] = (u - c0 as f32).max(0.0).min(1.0);
+            fv[lane] = (v - r0 as f32).max(0.0).min(1.0);
+            let idx0 = r0 * cols + c0;
+            let idx1 = idx0 + cols;
+            let lo = &elev[idx0..idx0 + 2];
+            let hi = &elev[idx1..idx1 + 2];
+            z00[lane] = lo[0];
+            z10[lane] = lo[1];
+            z01[lane] = hi[0];
+            z11[lane] = hi[1];
+        }
+
+        let mut z = [0.0_f32; 8];
+        let mut gx = [0.0_f32; 8];
+        let mut gy = [0.0_f32; 8];
+        for lane in 0..8 {
+            let a = z00[lane];
+            let b = z10[lane];
+            let c = z01[lane];
+            let d = z11[lane];
+            let u = fu[lane];
+            let v = fv[lane];
+            let ba = b - a;
+            let dc = d - c;
+            let z_lo = a + u * ba;
+            let z_hi = c + u * dc;
+            z[lane] = z_lo + v * (z_hi - z_lo);
+            gx[lane] = ((1.0 - v) * ba + v * dc) * inv_cell;
+            gy[lane] = ((1.0 - u) * (c - a) + u * (d - b)) * inv_cell;
+        }
+        (z, gx, gy)
+    }
+
+    /// 4-wide SoA batch elevation-only sampling in relative `f32` coordinates (for waypoint
+    /// materialization without gradient computation).
+    #[inline(always)]
+    #[allow(clippy::manual_clamp)] // Branchless max/min vectorizes cleanly without clamp()'s panic check.
+    pub(crate) fn sample_elevation_x4_f32(&self, rel_e: [f32; 4], rel_n: [f32; 4]) -> [f32; 4] {
+        let max_c = (self.cols - 1) as f32;
+        let max_r = (self.rows - 1) as f32;
+        let max_c0 = self.cols - 2;
+        let max_r0 = self.rows - 2;
+        let inv_cell = (1.0 / self.cell_size_m) as f32;
+        let cols = self.cols;
+        let elev = &self.elevations_m;
+
+        let mut fu = [0.0_f32; 4];
+        let mut fv = [0.0_f32; 4];
+        let mut z00 = [0.0_f32; 4];
+        let mut z10 = [0.0_f32; 4];
+        let mut z01 = [0.0_f32; 4];
+        let mut z11 = [0.0_f32; 4];
+
+        for lane in 0..4 {
+            let u = (rel_e[lane] * inv_cell).max(0.0).min(max_c);
+            let v = (rel_n[lane] * inv_cell).max(0.0).min(max_r);
+            let c0 = ((u as u32) as usize).min(max_c0);
+            let r0 = ((v as u32) as usize).min(max_r0);
+            fu[lane] = (u - c0 as f32).max(0.0).min(1.0);
+            fv[lane] = (v - r0 as f32).max(0.0).min(1.0);
+            let idx0 = r0 * cols + c0;
+            let idx1 = idx0 + cols;
+            let lo = &elev[idx0..idx0 + 2];
+            let hi = &elev[idx1..idx1 + 2];
+            z00[lane] = lo[0];
+            z10[lane] = lo[1];
+            z01[lane] = hi[0];
+            z11[lane] = hi[1];
+        }
+
+        let mut z = [0.0_f32; 4];
         for lane in 0..4 {
             let a = z00[lane];
             let b = z10[lane];
@@ -159,21 +264,47 @@ impl DemGrid {
             let z_lo = a + u * (b - a);
             let z_hi = c + u * (d - c);
             z[lane] = z_lo + v * (z_hi - z_lo);
-            gx[lane] = ((1.0 - v) * (b - a) + v * (d - c)) * inv_cell;
-            gy[lane] = ((1.0 - u) * (c - a) + u * (d - b)) * inv_cell;
         }
-        (z, gx, gy)
+        z
     }
 
-    /// 4-wide SoA batch gradient sampling at 4 query points.
-    #[inline]
-    pub(crate) fn sample_gradient_x4(
+    /// 4-wide SoA batch gradient sampling in relative `f32` coordinates.
+    #[inline(always)]
+    pub(crate) fn sample_gradient_x4_f32(
         &self,
-        east: [f64; 4],
-        north: [f64; 4],
-    ) -> ([f64; 4], [f64; 4]) {
-        let (_, gx, gy) = self.sample_elev_and_grad_x4(east, north);
+        rel_e: [f32; 4],
+        rel_n: [f32; 4],
+    ) -> ([f32; 4], [f32; 4]) {
+        let (_, gx, gy) = self.sample_elev_and_grad_x4_f32(rel_e, rel_n);
         (gx, gy)
+    }
+
+    /// Scalar elevation + gradient sampling in relative `f32` coordinates (tail helper).
+    #[inline(always)]
+    #[allow(clippy::manual_clamp)] // Branchless max/min vectorizes cleanly without clamp()'s panic check.
+    pub(crate) fn sample_elev_and_grad_f32(&self, rel_e: f32, rel_n: f32) -> (f32, f32, f32) {
+        let max_c = (self.cols - 1) as f32;
+        let max_r = (self.rows - 1) as f32;
+        let inv_cell = (1.0 / self.cell_size_m) as f32;
+        let u = (rel_e * inv_cell).max(0.0).min(max_c);
+        let v = (rel_n * inv_cell).max(0.0).min(max_r);
+        let c0 = ((u as u32) as usize).min(self.cols - 2);
+        let r0 = ((v as u32) as usize).min(self.rows - 2);
+        let fu = (u - c0 as f32).max(0.0).min(1.0);
+        let fv = (v - r0 as f32).max(0.0).min(1.0);
+        let idx0 = r0 * self.cols + c0;
+        let idx1 = idx0 + self.cols;
+        let lo = &self.elevations_m[idx0..idx0 + 2];
+        let hi = &self.elevations_m[idx1..idx1 + 2];
+        let (a, b, c, d) = (lo[0], lo[1], hi[0], hi[1]);
+        let ba = b - a;
+        let dc = d - c;
+        let z_lo = a + fu * ba;
+        let z_hi = c + fu * dc;
+        let z = z_lo + fv * (z_hi - z_lo);
+        let gx = ((1.0 - fv) * ba + fv * dc) * inv_cell;
+        let gy = ((1.0 - fu) * (c - a) + fu * (d - b)) * inv_cell;
+        (z, gx, gy)
     }
 
     /// Projects the local terrain gradient onto `heading_rad` (`atan2(dy, dx)`) and its left normal,

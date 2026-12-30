@@ -1,6 +1,6 @@
 use alloc::vec::Vec;
 
-use crate::math::{fabs, sqrt, sqrt_x4};
+use crate::math::{fabs, fabs_f32, sqrt, sqrt_x4_f32};
 use crate::types::{
     DemGrid, EnergySample, MissionPlan, PlannerConfig, RobotProfile, SegmentEnergy, SegmentHazard,
     GRAVITY_M_S2,
@@ -110,6 +110,7 @@ pub(crate) struct PolylineEval {
 
 /// Evaluates BOTH Forward (`waypoints[0..n]`) and Reverse (`waypoints[n-1..=0]`) traversals of a
 /// directed 3D polyline in a single 4-wide SoA pass, halving distance, `sqrt`, and DEM gradient work.
+#[inline(always)]
 pub(crate) fn evaluate_polyline_both_dirs(
     waypoints: &[[f64; 3]],
     speed_m_s: f32,
@@ -137,96 +138,87 @@ pub(crate) fn evaluate_polyline_both_dirs(
         ));
     }
 
-    let mass = robot.mass_kg as f64;
-    let c_rr = robot.rolling_coeff as f64;
-    let v = (speed_m_s as f64).max(1e-6);
-    let inv_v = 1.0 / v;
-    let inv_drive = 1.0 / (robot.drive_efficiency as f64);
-    let regen = robot.regen_efficiency as f64;
-    let aux = robot.aux_power_w as f64;
-    let mg = mass * GRAVITY_M_S2;
-    let mg_v = mg * v;
-    let max_long_lim = (robot.max_long_slope_pct as f64) + 1e-6;
-    let max_cross_lim = (robot.max_cross_slope_pct as f64) + 1e-6;
-    let inv_3600 = 1.0 / 3600.0;
+    let c_rr = robot.rolling_coeff;
+    let v = speed_m_s.max(1e-6);
+    let inv_v = 1.0_f32 / v;
+    let inv_drive = 1.0_f32 / robot.drive_efficiency;
+    let regen = robot.regen_efficiency;
+    let aux = robot.aux_power_w;
+    let mg_v = robot.mass_kg * (GRAVITY_M_S2 as f32) * v;
+    let max_long_lim = robot.max_long_slope_pct + 1e-5;
+    let max_cross_lim = robot.max_cross_slope_pct + 1e-5;
+    let inv_3600 = 1.0_f32 / 3600.0;
+    let (oe, on) = dem.map_or((0.0, 0.0), |g| (g.origin_east_m, g.origin_north_m));
+    let has_dem = dem.is_some();
 
-    let mut total_dist = 0.0;
-    let mut total_dur = 0.0;
-    let mut total_fwd_wh = 0.0;
-    let mut total_rev_wh = 0.0;
+    let mut total_dist = 0.0_f64;
+    let mut total_dur = 0.0_f64;
+    let mut total_fwd_wh = 0.0_f64;
+    let mut total_rev_wh = 0.0_f64;
     let mut max_long = 0.0_f64;
     let mut max_cross = 0.0_f64;
 
     let mut idx = 0usize;
     while idx + 4 <= n_edges {
-        let mut dx = [0.0_f64; 4];
-        let mut dy = [0.0_f64; 4];
-        let mut dz = [0.0_f64; 4];
-        let mut mx = [0.0_f64; 4];
-        let mut my = [0.0_f64; 4];
-        let mut horiz2 = [0.0_f64; 4];
-        let mut len2 = [0.0_f64; 4];
+        let mut dx = [0.0_f32; 4];
+        let mut dy = [0.0_f32; 4];
+        let mut dz = [0.0_f32; 4];
+        let mut mx = [0.0_f32; 4];
+        let mut my = [0.0_f32; 4];
+        let mut horiz2 = [0.0_f32; 4];
+        let mut len2 = [0.0_f32; 4];
 
         for lane in 0..4 {
             let p0 = waypoints[idx + lane];
             let p1 = waypoints[idx + lane + 1];
-            let lx = p1[0] - p0[0];
-            let ly = p1[1] - p0[1];
-            let lz = p1[2] - p0[2];
+            let lx = (p1[0] - p0[0]) as f32;
+            let ly = (p1[1] - p0[1]) as f32;
+            let lz = (p1[2] - p0[2]) as f32;
             dx[lane] = lx;
             dy[lane] = ly;
             dz[lane] = lz;
-            mx[lane] = 0.5 * (p0[0] + p1[0]);
-            my[lane] = 0.5 * (p0[1] + p1[1]);
+            mx[lane] = (0.5 * (p0[0] + p1[0]) - oe) as f32;
+            my[lane] = (0.5 * (p0[1] + p1[1]) - on) as f32;
             let h2 = lx * lx + ly * ly;
             horiz2[lane] = h2;
             len2[lane] = h2 + lz * lz;
         }
 
-        let ds_horiz = sqrt_x4(horiz2);
-        let ds = sqrt_x4(len2);
+        let ds_horiz = sqrt_x4_f32(horiz2);
+        let ds = sqrt_x4_f32(len2);
 
         let (gx, gy) = if let Some(grid) = dem {
-            grid.sample_gradient_x4(mx, my)
+            grid.sample_gradient_x4_f32(mx, my)
         } else {
             ([0.0; 4], [0.0; 4])
         };
 
         let mut any_hazard = false;
-        let mut lane_dist = [0.0_f64; 4];
-        let mut lane_dur = [0.0_f64; 4];
-        let mut lane_fwd_wh = [0.0_f64; 4];
-        let mut lane_rev_wh = [0.0_f64; 4];
-        let mut lane_abs_long = [0.0_f64; 4];
-        let mut lane_abs_cross = [0.0_f64; 4];
+        let mut lane_dist = [0.0_f32; 4];
+        let mut lane_dur = [0.0_f32; 4];
+        let mut lane_fwd_wh = [0.0_f32; 4];
+        let mut lane_rev_wh = [0.0_f32; 4];
+        let mut lane_abs_long = [0.0_f32; 4];
+        let mut lane_abs_cross = [0.0_f32; 4];
 
         for lane in 0..4 {
             let s = ds[lane];
             let sh = ds_horiz[lane];
-            let cross = if sh > 1e-9 && dem.is_some() {
-                let inv_h = 1.0 / sh;
-                100.0 * (gx[lane] * (-dy[lane] * inv_h) + gy[lane] * (dx[lane] * inv_h))
+            let inv_h = 1.0_f32 / sh;
+            let cross = if has_dem {
+                100.0_f32 * (gx[lane] * (-dy[lane] * inv_h) + gy[lane] * (dx[lane] * inv_h))
             } else {
                 0.0
             };
-            let abs_c = fabs(cross);
-            if s <= 1e-12 {
-                if abs_c > max_cross_lim {
-                    any_hazard = true;
-                }
-                lane_abs_cross[lane] = abs_c;
-                continue;
-            }
-            let long_pct = if sh > 1e-12 {
-                100.0 * dz[lane] / sh
-            } else {
-                f64::INFINITY
-            };
-            let abs_l = fabs(long_pct);
-            if abs_l > max_long_lim || abs_c > max_cross_lim {
-                any_hazard = true;
-            }
-            let inv_s = 1.0 / s;
+            let abs_c = fabs_f32(cross);
+            let abs_l = fabs_f32(100.0_f32 * dz[lane] * inv_h);
+            let ok = (sh > 1e-6)
+                & (s > 1e-6)
+                & (abs_l <= max_long_lim)
+                & (abs_c <= max_cross_lim);
+            any_hazard |= !ok;
+
+            let inv_s = 1.0_f32 / s;
             let roll_term = c_rr * (sh * inv_s);
             let grade_term = dz[lane] * inv_s;
             let p_mech_fwd = mg_v * (roll_term + grade_term);
@@ -256,31 +248,50 @@ pub(crate) fn evaluate_polyline_both_dirs(
                 let p0 = waypoints[idx + lane];
                 let p1 = waypoints[idx + lane + 1];
                 let cross_pct = if let Some(grid) = dem {
-                    let sh = ds_horiz[lane];
+                    let ldx = p1[0] - p0[0];
+                    let ldy = p1[1] - p0[1];
+                    let sh = sqrt(ldx * ldx + ldy * ldy);
                     if sh > 1e-9 {
-                        let (dgx, dgy) = grid.sample_gradient(mx[lane], my[lane]);
-                        (100.0 * (dgx * (-dy[lane] / sh) + dgy * (dx[lane] / sh))) as f32
+                        let (dgx, dgy) =
+                            grid.sample_gradient(0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1]));
+                        (100.0 * (dgx * (-ldy / sh) + dgy * (ldx / sh))) as f32
                     } else {
                         0.0
                     }
                 } else {
                     0.0
                 };
-                evaluate_segment_energy(p0, p1, speed_m_s, cross_pct, robot)
+                let fwd_seg = evaluate_segment_energy(p0, p1, speed_m_s, cross_pct, robot)
                     .map_err(|h| (idx + lane, h))?;
+                let rev_seg = evaluate_segment_energy(p1, p0, speed_m_s, -cross_pct, robot)
+                    .map_err(|h| (idx + lane, h))?;
+                total_dist += fwd_seg.distance_m;
+                total_dur += fwd_seg.duration_s;
+                total_fwd_wh += fwd_seg.energy_wh;
+                total_rev_wh += rev_seg.energy_wh;
+                max_long = max_long.max(fabs(fwd_seg.long_slope_pct));
+                max_cross = max_cross.max(fabs(fwd_seg.cross_slope_pct));
             }
+            idx += 4;
+            continue;
         }
 
-        total_dist += (lane_dist[0] + lane_dist[1]) + (lane_dist[2] + lane_dist[3]);
-        total_dur += (lane_dur[0] + lane_dur[1]) + (lane_dur[2] + lane_dur[3]);
-        total_fwd_wh += (lane_fwd_wh[0] + lane_fwd_wh[1]) + (lane_fwd_wh[2] + lane_fwd_wh[3]);
-        total_rev_wh += (lane_rev_wh[0] + lane_rev_wh[1]) + (lane_rev_wh[2] + lane_rev_wh[3]);
-        max_long = max_long
-            .max(lane_abs_long[0].max(lane_abs_long[1]))
-            .max(lane_abs_long[2].max(lane_abs_long[3]));
-        max_cross = max_cross
-            .max(lane_abs_cross[0].max(lane_abs_cross[1]))
-            .max(lane_abs_cross[2].max(lane_abs_cross[3]));
+        total_dist += ((lane_dist[0] + lane_dist[1]) + (lane_dist[2] + lane_dist[3])) as f64;
+        total_dur += ((lane_dur[0] + lane_dur[1]) + (lane_dur[2] + lane_dur[3])) as f64;
+        total_fwd_wh +=
+            ((lane_fwd_wh[0] + lane_fwd_wh[1]) + (lane_fwd_wh[2] + lane_fwd_wh[3])) as f64;
+        total_rev_wh +=
+            ((lane_rev_wh[0] + lane_rev_wh[1]) + (lane_rev_wh[2] + lane_rev_wh[3])) as f64;
+        max_long = max_long.max(
+            (lane_abs_long[0]
+                .max(lane_abs_long[1])
+                .max(lane_abs_long[2].max(lane_abs_long[3]))) as f64,
+        );
+        max_cross = max_cross.max(
+            (lane_abs_cross[0]
+                .max(lane_abs_cross[1])
+                .max(lane_abs_cross[2].max(lane_abs_cross[3]))) as f64,
+        );
         idx += 4;
     }
 

@@ -10,12 +10,20 @@ The workspace uses Rust edition 2021 (`rust-version = "1.87"`) with four crates 
 
 | Crate | Artifacts | Purpose |
 |---|---|---|
-| **`sub-pathplan-core`** | `sub_pathplan_core` | `#![no_std]` + `alloc` solver with `#![forbid(unsafe_code)]`, `default = ["libm"]`, optional `std` hardware-FP and `serde` features, terramechanics energy model, headland kinematics, and CARP sortie splitter. |
-| **`sub-pathplan-cli`** | `sub-pathplan` | Command-line tool for mission planning, invariant validation, energy simulation, GeoJSON export, and benchmarking. |
-| **`sub-pathplan-ffi`** | `libsub_pathplan.so.0`, `libsub_pathplan.a` | Panic-safe C99 FFI (`cdylib`, `staticlib`, `rlib`), `include/sub_pathplan.h`, ELF SONAME `libsub_pathplan.so.0`, and `sub-pathplan.pc`. |
-| **`sub-pathplan-wasm`** | `sub_pathplan_wasm` | `wasm-bindgen` bindings for browser mission previews, GeoJSON overlays, per-sortie State-of-Charge (SoC) curves, and slope heatmaps. |
+| **`sub-pathplan-core`** | `sub_pathplan_core` | `#![no_std]` + `alloc` solver with `#![forbid(unsafe_code)]`, `default = ["libm"]`, optional `std`, `serde`, `simd`, and `parallel` features, terramechanics energy model, headland kinematics, and CARP sortie splitter. |
+| **`sub-pathplan-cli`** | `sub-pathplan` | Command-line tool (`serde`, `std`, `simd`, `parallel`) for mission planning, invariant validation, energy simulation, GeoJSON export, and benchmarking. |
+| **`sub-pathplan-ffi`** | `libsub_pathplan.so.0`, `libsub_pathplan.a` | Panic-safe C99 FFI (`cdylib`, `staticlib`, `rlib`, `serde`, `std`, `simd`, `parallel`), `include/sub_pathplan.h`, ELF SONAME `libsub_pathplan.so.0`, and `sub-pathplan.pc`. |
+| **`sub-pathplan-wasm`** | `sub_pathplan_wasm` | `wasm-bindgen` bindings (`serde`, `std`, single-threaded) for browser mission previews, GeoJSON overlays, per-sortie State-of-Charge (SoC) curves, and slope heatmaps. |
 
-`sub-pathplan-core` keeps `default = ["libm"]` so bare-metal (`x86_64-unknown-none`) and WebAssembly (`wasm32-unknown-unknown`) targets stay `#![no_std]` without extra flags. On hosted targets, enable the opt-in `std` feature (`features = ["std"]`) to use hardware floating-point instructions instead of software `libm`.
+### Core Feature Flags (`sub-pathplan-core` v0.4.0)
+
+| Feature | Implies | Behavior |
+|---|---|---|
+| `default` (`libm`) | `dep:libm` | Pure `#![no_std]` + `alloc` with zero extra default dependencies. Compiles for `x86_64-unknown-none` and `wasm32-unknown-unknown`. |
+| `std` | none | Uses hardware floating-point instructions instead of software `libm` on hosted targets. |
+| `serde` | `dep:serde` | Derives `Serialize` and `Deserialize` on all public mission types. |
+| `simd` | `std`, `dep:pulp` | Enables safe runtime SIMD dispatch (AVX2+FMA, AVX-512, SSE2, NEON) for relative-`f32` DEM, energy, turn, and transit kernels while keeping `#![forbid(unsafe_code)]`. |
+| `parallel` | `std`, `dep:rayon` | Enables multi-core execution for `plan_missions_batch` and internal row/turn stages at `>= 256` rows. |
 
 All physical quantities use metric SI units: meters (`m`), meters per second (`m/s`), radians (`rad`), kilograms (`kg`), Watts (`W`), Watt-hours (`Wh`), seconds (`s`), and percent grade (`slope_pct = 100 * dz / ds_horiz`).
 
@@ -92,9 +100,15 @@ assert!(!plan.sorties.is_empty());
 let preview_cfg = PlannerConfig::fast_preview();
 let preview_plan = plan_mission(&rows, &headland, dock, &robot, &preview_cfg)?;
 assert!(!preview_plan.sorties.is_empty());
+
+// Multi-field batch planning (parallel via rayon under `parallel`, sequential otherwise)
+let batch_results = sub_pathplan_core::plan_missions_batch(&[
+    sub_pathplan_core::synthetic_benchmark_field(),
+]);
+assert_eq!(batch_results.len(), 1);
 ```
 
-Use `PlannerConfig::fast_preview()` for standalone fast previews, or `cfg.with_fast_preview()` to keep an existing DEM, strategy, and cross-aisle list. Fast preview uses coarser turn and transit integration steps and a capped seed budget while keeping zero validation violations and total energy within `0.5%` of `PlannerConfig::default()`.
+Use `PlannerConfig::fast_preview()` for standalone fast previews, or `cfg.with_fast_preview()` to keep an existing DEM, strategy, and cross-aisle list. Fast preview uses coarser turn and transit integration steps and a capped seed budget while keeping zero validation violations and total energy within `0.5%` of `PlannerConfig::default()`. Call `plan_missions_batch(&inputs)` to plan multiple fields in parallel when `parallel` is enabled.
 
 ### CLI (`sub-pathplan`)
 
@@ -114,9 +128,11 @@ cargo build --release -p sub-pathplan-cli
 # Export GeoJSON FeatureCollection for GIS inspection (also supports --fast)
 ./target/release/sub-pathplan export-geojson --preset synthetic-12ha --plan mission_plan.json -o mission.geojson
 
-# Run the 100-row benchmark and verify exact and fast-preview gates
+# Run the 100-row benchmark (exact and fast preview), 500-row scaling, and 16-field parallel batch
 ./target/release/sub-pathplan bench --check-gates
 ./target/release/sub-pathplan bench --fast --check-gates
+./target/release/sub-pathplan bench --rows 500 --warmup 1 --rounds 3
+./target/release/sub-pathplan bench --batch 16 --warmup 1 --rounds 3
 ```
 
 ### C99 FFI (`libsub_pathplan`)
@@ -187,12 +203,14 @@ packaging/build-debs.sh --out-dir dist/
 - **Headland non-productive distance reduction:** `>= 20%`
 - **Release single-core latency:** `< 50 ms`
 
-Measured release results on the 12.7 ha benchmark (`0` validation violations, `min_soc_pct >= 20%`):
+Measured release results (`v0.4.0`, `std` + `simd` + `parallel`, `0` validation violations, `min_soc_pct >= 20%`):
 
-| Mode | `linux-amd64` CI | Desktop `x86_64` | Energy reduction | Headland reduction | Energy delta vs exact |
-|---|---:|---:|---:|---:|---:|
-| Exact (`PlannerConfig::default()`) | `1.70 ms` | `~474 to 495 µs` | `14.76%` | `35.42%` | `0.00%` |
-| Fast preview (`--fast` / `fast_preview()`) | `< 1.0 ms` | `~236 µs` | `14.77%` | `35.50%` | `-0.09%` |
+| Workload | Desktop `x86_64` (AVX2+FMA) | Scaling / Notes | Energy reduction | Headland reduction |
+|---|---:|---|---:|---:|
+| 100 rows exact (`PlannerConfig::default()`) | `350 µs` | `365 µs` SSE2 baseline (`58.1M Ir`) | `14.76%` | `35.42%` |
+| 100 rows fast preview (`--fast` / `fast_preview()`) | `182 µs` | `-0.09%` energy delta vs exact (`30.7M Ir`) | `14.77%` | `35.50%` |
+| 500 rows exact (`--rows 500`) | `1.70 ms` | `1.53x` over `2.60 ms` single-thread | `>= 12%` | `>= 20%` |
+| 32-field batch (`plan_missions_batch`, 100 rows each) | `1.68 ms` | `6.7x` over sequential (`~19,000 fields/s`) | `14.76%` | `35.42%` |
 
 ## Research Basis
 

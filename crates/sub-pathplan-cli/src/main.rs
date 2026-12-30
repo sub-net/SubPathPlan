@@ -12,10 +12,10 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use sub_pathplan_core::{
-    evaluate_segment_energy, plan_mission, simulate_mission_energy, synthetic_benchmark_field,
-    validate_mission, EnergySample, MissionInput, MissionPlan, PlanError, PlannerConfig,
-    RobotProfile, RoutingStrategy, SegmentHazard, SegmentKind, ValidationReport,
-    ValidationViolation, CRATE_VERSION,
+    evaluate_segment_energy, plan_mission, plan_missions_batch, simulate_mission_energy,
+    synthetic_benchmark_field, synthetic_field_with_rows, validate_mission, EnergySample,
+    MissionInput, MissionPlan, PlanError, PlannerConfig, RobotProfile, RoutingStrategy,
+    SegmentHazard, SegmentKind, ValidationReport, ValidationViolation, CRATE_VERSION,
 };
 
 const HELP_ROOT: &str = "\
@@ -110,11 +110,13 @@ Options:
 
 const HELP_BENCH: &str = "\
 Usage:
-  sub-pathplan bench [--fast] [--warmup <N>] [--rounds <N>] [--check-gates]
-                     [--max-latency-ms <MS>] [--format <text|json>]
+  sub-pathplan bench [--rows <N>] [--batch <K>] [--fast] [--warmup <N>] [--rounds <N>]
+                     [--check-gates] [--max-latency-ms <MS>] [--format <text|json>]
                      [--output <FILE>] [--compact]
 
 Options:
+  --rows <N>             Number of rows in synthetic sloped field (default: 100)
+  --batch <K>            Number of fields per batch via plan_missions_batch (default: 1)
   --fast                 Benchmark fast-preview preset (with_fast_preview)
   --warmup <N>           Warmup runs before timing (default: 1)
   --rounds <N>           Timed rounds for median solver latency (default: 5)
@@ -1207,6 +1209,7 @@ struct BenchReport {
     build_profile: &'static str,
     fast_preview: bool,
     row_count: usize,
+    batch_size: usize,
     warmup_rounds: usize,
     timed_rounds: usize,
     naive_energy_wh: f32,
@@ -1227,12 +1230,16 @@ struct BenchReport {
     solver_latency_ms: f64,
     min_latency_ms: f64,
     max_latency_ms: f64,
+    per_field_latency_ms: f64,
+    throughput_fields_per_s: f64,
     validation_ok: bool,
     validation_violations: usize,
     gates: BenchGates,
 }
 
 fn cmd_bench(args: &[String]) -> Result<(), CliError> {
+    let mut row_count: usize = 100;
+    let mut batch_size: usize = 1;
     let mut fast = false;
     let mut warmup: usize = 1;
     let mut rounds: usize = 5;
@@ -1248,6 +1255,24 @@ fn cmd_bench(args: &[String]) -> Result<(), CliError> {
             "-h" | "--help" => {
                 print!("{HELP_BENCH}");
                 return Ok(());
+            }
+            "--rows" => {
+                let raw = next_val(args, &mut i, "--rows")?;
+                row_count = raw
+                    .parse::<usize>()
+                    .map_err(|_| CliError::usage(format!("invalid --rows '{raw}'")))?;
+                if row_count == 0 {
+                    return Err(CliError::usage("--rows must be >= 1"));
+                }
+            }
+            "--batch" => {
+                let raw = next_val(args, &mut i, "--batch")?;
+                batch_size = raw
+                    .parse::<usize>()
+                    .map_err(|_| CliError::usage(format!("invalid --batch '{raw}'")))?;
+                if batch_size == 0 {
+                    return Err(CliError::usage("--batch must be >= 1"));
+                }
             }
             "--fast" => fast = true,
             "--warmup" => {
@@ -1292,7 +1317,11 @@ fn cmd_bench(args: &[String]) -> Result<(), CliError> {
         )));
     }
 
-    let input = synthetic_benchmark_field();
+    let input = if row_count == 100 {
+        synthetic_benchmark_field()
+    } else {
+        synthetic_field_with_rows(row_count)
+    };
 
     let base_cfg = if fast {
         input.config.clone().with_fast_preview()
@@ -1314,40 +1343,85 @@ fn cmd_bench(args: &[String]) -> Result<(), CliError> {
     let mut opt_cfg = base_cfg;
     opt_cfg.strategy = RoutingStrategy::Optimized;
 
-    for _ in 0..warmup {
-        let warm_plan = plan_mission(
-            &input.rows,
-            &input.headland_boundary,
-            input.dock_xyz_m,
-            &input.robot,
-            &opt_cfg,
-        )
-        .map_err(|e| CliError::runtime(format!("optimized warmup planning failed: {e}")))?;
-        black_box(warm_plan.sorties.len());
-    }
-
     let mut latencies_ms = Vec::with_capacity(rounds);
-    let mut optimized_plan: Option<MissionPlan> = None;
-    for _ in 0..rounds {
-        let t0 = Instant::now();
-        let plan = plan_mission(
-            &input.rows,
-            &input.headland_boundary,
-            input.dock_xyz_m,
-            &input.robot,
-            &opt_cfg,
-        )
-        .map_err(|e| CliError::runtime(format!("optimized planning failed: {e}")))?;
-        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        black_box(plan.total_energy_wh);
-        latencies_ms.push(elapsed_ms);
-        optimized_plan = Some(plan);
-    }
-    let optimized_plan = optimized_plan.expect("rounds >= 1");
+    let optimized_plan = if batch_size > 1 {
+        let mut opt_input = input.clone();
+        opt_input.config = opt_cfg.clone();
+        let batch_inputs = vec![opt_input; batch_size];
+
+        for _ in 0..warmup {
+            let warm = plan_missions_batch(&batch_inputs);
+            for (idx, res) in warm.into_iter().enumerate() {
+                let plan = res.map_err(|e| {
+                    CliError::runtime(format!("batch warmup planning failed at index {idx}: {e}"))
+                })?;
+                black_box(plan.sorties.len());
+            }
+        }
+
+        let mut last_first_plan: Option<MissionPlan> = None;
+        for _ in 0..rounds {
+            let t0 = Instant::now();
+            let results = plan_missions_batch(&batch_inputs);
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let mut total_wh = 0.0f32;
+            let mut first_plan: Option<MissionPlan> = None;
+            for (idx, res) in results.into_iter().enumerate() {
+                let plan = res.map_err(|e| {
+                    CliError::runtime(format!("batch planning failed at index {idx}: {e}"))
+                })?;
+                total_wh += plan.total_energy_wh;
+                if first_plan.is_none() {
+                    first_plan = Some(plan);
+                }
+            }
+            black_box(total_wh);
+            latencies_ms.push(elapsed_ms);
+            last_first_plan = first_plan;
+        }
+        last_first_plan.expect("batch_size >= 1 and rounds >= 1")
+    } else {
+        for _ in 0..warmup {
+            let warm_plan = plan_mission(
+                &input.rows,
+                &input.headland_boundary,
+                input.dock_xyz_m,
+                &input.robot,
+                &opt_cfg,
+            )
+            .map_err(|e| CliError::runtime(format!("optimized warmup planning failed: {e}")))?;
+            black_box(warm_plan.sorties.len());
+        }
+
+        let mut last_plan: Option<MissionPlan> = None;
+        for _ in 0..rounds {
+            let t0 = Instant::now();
+            let plan = plan_mission(
+                &input.rows,
+                &input.headland_boundary,
+                input.dock_xyz_m,
+                &input.robot,
+                &opt_cfg,
+            )
+            .map_err(|e| CliError::runtime(format!("optimized planning failed: {e}")))?;
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            black_box(plan.total_energy_wh);
+            latencies_ms.push(elapsed_ms);
+            last_plan = Some(plan);
+        }
+        last_plan.expect("rounds >= 1")
+    };
+
     latencies_ms.sort_by(f64::total_cmp);
     let solver_latency_ms = latencies_ms[latencies_ms.len() / 2];
     let min_latency_ms = latencies_ms[0];
     let max_latency_ms = *latencies_ms.last().expect("non-empty");
+    let per_field_latency_ms = solver_latency_ms / (batch_size as f64);
+    let throughput_fields_per_s = if solver_latency_ms > 0.0 {
+        (batch_size as f64) * 1000.0 / solver_latency_ms
+    } else {
+        0.0
+    };
 
     let validation = validate_mission(
         &input.rows,
@@ -1383,7 +1457,7 @@ fn cmd_bench(args: &[String]) -> Result<(), CliError> {
     let headland_distance_reduction_pass =
         headland_distance_reduction_pct >= GATE_HEADLAND_REDUCTION_PCT;
     let validation_pass = validation.is_valid;
-    let latency_pass = solver_latency_ms < latency_target_ms;
+    let latency_pass = per_field_latency_ms < latency_target_ms;
     let all_passed = energy_reduction_pass
         && headland_distance_reduction_pass
         && validation_pass
@@ -1393,6 +1467,7 @@ fn cmd_bench(args: &[String]) -> Result<(), CliError> {
         build_profile,
         fast_preview: fast,
         row_count: input.rows.len(),
+        batch_size,
         warmup_rounds: warmup,
         timed_rounds: rounds,
         naive_energy_wh: naive_plan.total_energy_wh,
@@ -1413,6 +1488,8 @@ fn cmd_bench(args: &[String]) -> Result<(), CliError> {
         solver_latency_ms,
         min_latency_ms,
         max_latency_ms,
+        per_field_latency_ms,
+        throughput_fields_per_s,
         validation_ok: validation.is_valid,
         validation_violations: validation.violations.len(),
         gates: BenchGates {
@@ -1457,9 +1534,14 @@ fn cmd_bench(args: &[String]) -> Result<(), CliError> {
             ));
         }
         if report.gates.latency_enforced && !report.gates.latency_pass {
+            let (label, measured) = if report.batch_size > 1 {
+                ("per_field_latency_ms", report.per_field_latency_ms)
+            } else {
+                ("solver_latency_ms", report.solver_latency_ms)
+            };
             failures.push(format!(
-                "solver_latency_ms {:.2} ms >= {:.1} ms",
-                report.solver_latency_ms, report.gates.latency_target_ms
+                "{label} {measured:.2} ms >= {:.1} ms",
+                report.gates.latency_target_ms
             ));
         }
         return Err(CliError::runtime(format!(
@@ -1499,8 +1581,45 @@ fn format_bench_text(r: &BenchReport) -> String {
         "exact"
     };
 
+    let header = if r.batch_size > 1 {
+        format!(
+            "SubPathPlan Batch Sloped-Field Benchmark ({}, {}, {}x {} rows, {} timed rounds)",
+            r.build_profile, mode, r.batch_size, r.row_count, r.timed_rounds
+        )
+    } else if r.row_count == 100 {
+        format!(
+            "SubPathPlan 12.7 ha Sloped-Field Benchmark ({}, {}, {} rows, {} timed rounds)",
+            r.build_profile, mode, r.row_count, r.timed_rounds
+        )
+    } else {
+        format!(
+            "SubPathPlan Synthetic Sloped-Field Benchmark ({}, {}, {} rows, {} timed rounds)",
+            r.build_profile, mode, r.row_count, r.timed_rounds
+        )
+    };
+
+    let latency_line = if r.batch_size > 1 {
+        format!(
+            "Batch latency (ms):       median {lat_med:7.2}  (min {lat_min:.2}, max {lat_max:.2})  |  {per_field:.3} ms/field  |  {tput:.1} fields/s  [{lat_note}]",
+            lat_med = r.solver_latency_ms,
+            lat_min = r.min_latency_ms,
+            lat_max = r.max_latency_ms,
+            per_field = r.per_field_latency_ms,
+            tput = r.throughput_fields_per_s,
+            lat_note = latency_note,
+        )
+    } else {
+        format!(
+            "Solver latency (ms):      median {lat_med:7.2}  (min {lat_min:.2}, max {lat_max:.2})  [{lat_note}]",
+            lat_med = r.solver_latency_ms,
+            lat_min = r.min_latency_ms,
+            lat_max = r.max_latency_ms,
+            lat_note = latency_note,
+        )
+    };
+
     format!(
-        "SubPathPlan 12.7 ha Sloped-Field Benchmark ({build}, {mode}, {rows} rows, {rounds} timed rounds)\n\
+        "{header}\n\
          ------------------------------------------------------------------------\n\
          Total energy (Wh):        naive {n_wh:9.2}  |  optimized {o_wh:9.2}  |  reduction {e_red:6.2}%  [{e_gate} >= {e_tgt:.1}%]\n\
          Headland distance (m):    naive {n_hl:9.2}  |  optimized {o_hl:9.2}  |  reduction {h_red:6.2}%  [{h_gate} >= {h_tgt:.1}%]\n\
@@ -1510,11 +1629,9 @@ fn format_bench_text(r: &BenchReport) -> String {
          Mission duration (s):     naive {n_dur:9.1}  |  optimized {o_dur:9.1}\n\
          Min sortie SoC (%):       optimized {min_soc:5.2}%\n\
          Validation invariants:    {v_gate} ({v_cnt} violations)\n\
-         Solver latency (ms):      median {lat_med:7.2}  (min {lat_min:.2}, max {lat_max:.2})  [{lat_note}]\n\
+         {latency_line}\n\
          Overall gate status:      {overall}\n",
-        build = r.build_profile,
-        rows = r.row_count,
-        rounds = r.timed_rounds,
+        header = header,
         n_wh = r.naive_energy_wh,
         o_wh = r.optimized_energy_wh,
         e_red = r.energy_reduction_pct,
@@ -1536,10 +1653,7 @@ fn format_bench_text(r: &BenchReport) -> String {
         min_soc = r.optimized_min_soc_pct,
         v_gate = pass_fail(r.gates.validation_pass),
         v_cnt = r.validation_violations,
-        lat_med = r.solver_latency_ms,
-        lat_min = r.min_latency_ms,
-        lat_max = r.max_latency_ms,
-        lat_note = latency_note,
+        latency_line = latency_line,
         overall = pass_fail(r.gates.all_passed),
     )
 }

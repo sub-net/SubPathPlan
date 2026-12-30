@@ -15,7 +15,16 @@ use crate::types::{DemGrid, MissionInput, PlannerConfig, RobotProfile, RowPolyli
 ///   skip-row Dubins U-turns or tight adjacent fishtails.
 #[must_use]
 pub fn synthetic_benchmark_field() -> MissionInput {
-    let num_rows: usize = 100;
+    synthetic_field_with_rows(100)
+}
+
+/// Generates the same deterministic sloped-field layout as [`synthetic_benchmark_field`] with
+/// `row_count` rows (`3.2 m` spacing, `135..=165 m` rows, `8%..=16%` hillside grade, DEM sized to
+/// the field, battery `360 Wh + 1 Wh` per row above `100`). `row_count` below `2` is raised to
+/// `2`. `synthetic_field_with_rows(100)` equals [`synthetic_benchmark_field`] exactly.
+#[must_use]
+pub fn synthetic_field_with_rows(row_count: usize) -> MissionInput {
+    let num_rows: usize = row_count.max(2);
     let row_spacing_m = 3.2_f64;
     let avg_row_len_m = 150.0_f64;
     let headland_pad_x = 12.0_f64;
@@ -94,7 +103,9 @@ pub fn synthetic_benchmark_field() -> MissionInput {
 
     let robot = RobotProfile {
         mass_kg: 180.0,
-        battery_wh: 360.0,
+        // `360 Wh` for the 100-row benchmark; larger fields add `1 Wh` per extra row so the
+        // longest dock round trip (`~0.5 Wh` per row of span) plus one row still fits a sortie.
+        battery_wh: 360.0 + num_rows.saturating_sub(100) as f32,
         reserve_soc_pct: 20.0,
         safety_margin: 1.15,
         nominal_speed_m_s: 1.2,

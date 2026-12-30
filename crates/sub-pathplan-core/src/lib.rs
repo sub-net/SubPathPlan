@@ -3,17 +3,20 @@
 
 extern crate alloc;
 
+mod batch;
 mod energy;
 mod fixtures;
 mod geometry;
 mod headland;
 mod math;
 mod planner;
+mod simd;
 mod terrain;
 pub mod types;
 
+pub use batch::plan_missions_batch;
 pub use energy::{evaluate_segment_energy, simulate_mission_energy};
-pub use fixtures::synthetic_benchmark_field;
+pub use fixtures::{synthetic_benchmark_field, synthetic_field_with_rows};
 pub use headland::plan_headland_turn;
 pub use planner::{plan_mission, validate_mission};
 pub use types::{
@@ -574,6 +577,61 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn batch_and_large_field_execution_paths_match_sequential_output() {
+        // Batch API: same order and values as individual sequential solves.
+        let inputs: Vec<MissionInput> = [12usize, 40, 100, 7]
+            .iter()
+            .map(|&n| synthetic_field_with_rows(n))
+            .collect();
+        let batch = plan_missions_batch(&inputs);
+        assert_eq!(batch.len(), inputs.len());
+        for (input, got) in inputs.iter().zip(&batch) {
+            let want = plan_mission(
+                &input.rows,
+                &input.headland_boundary,
+                input.dock_xyz_m,
+                &input.robot,
+                &input.config,
+            );
+            assert_eq!(got, &want);
+        }
+        assert_eq!(synthetic_field_with_rows(100), synthetic_benchmark_field());
+
+        // 300 rows crosses the multi-core threshold: the parallel path must equal the
+        // single-threaded path bit for bit, and runtime SIMD dispatch must equal the baseline.
+        let big = synthetic_field_with_rows(300);
+        let solve = |parallel: bool| {
+            crate::planner::plan_mission_with(
+                &big.rows,
+                &big.headland_boundary,
+                big.dock_xyz_m,
+                &big.robot,
+                &big.config,
+                crate::planner::ExecOpts { parallel },
+            )
+            .expect("300-row plan succeeds")
+        };
+        let single = solve(false);
+        assert_eq!(solve(true), single);
+        #[cfg(feature = "simd")]
+        {
+            crate::simd::set_force_baseline(true);
+            let baseline = solve(false);
+            crate::simd::set_force_baseline(false);
+            assert_eq!(baseline, single);
+        }
+        let report = validate_mission(
+            &big.rows,
+            &big.headland_boundary,
+            big.dock_xyz_m,
+            &big.robot,
+            &big.config,
+            &single,
+        );
+        assert!(report.is_valid, "300-row plan invalid: {:?}", report.violations);
     }
 
     #[test]

@@ -396,6 +396,57 @@ fn fast_preview_plan_validate_geojson_and_bench_gates() {
 }
 
 #[test]
+fn bench_custom_rows_and_parallel_batch_throughput() {
+    let rows_out = run_cli(&[
+        "bench",
+        "--rows",
+        "300",
+        "--warmup",
+        "0",
+        "--rounds",
+        "1",
+        "--format",
+        "json",
+    ]);
+    assert!(
+        rows_out.status.success(),
+        "bench --rows 300 failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&rows_out.stdout),
+        String::from_utf8_lossy(&rows_out.stderr)
+    );
+    let rows_report: Value = serde_json::from_slice(&rows_out.stdout).expect("valid rows JSON");
+    assert_eq!(rows_report["row_count"], 300);
+    assert_eq!(rows_report["batch_size"], 1);
+    assert_eq!(rows_report["validation_ok"], Value::Bool(true));
+    assert!(rows_report["solver_latency_ms"].as_f64().unwrap() > 0.0);
+
+    let batch_out = run_cli(&[
+        "bench",
+        "--batch",
+        "4",
+        "--warmup",
+        "0",
+        "--rounds",
+        "1",
+        "--format",
+        "json",
+    ]);
+    assert!(
+        batch_out.status.success(),
+        "bench --batch 4 failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&batch_out.stdout),
+        String::from_utf8_lossy(&batch_out.stderr)
+    );
+    let batch_report: Value = serde_json::from_slice(&batch_out.stdout).expect("valid batch JSON");
+    assert_eq!(batch_report["row_count"], 100);
+    assert_eq!(batch_report["batch_size"], 4);
+    assert_eq!(batch_report["validation_ok"], Value::Bool(true));
+    assert!(batch_report["solver_latency_ms"].as_f64().unwrap() > 0.0);
+    assert!(batch_report["per_field_latency_ms"].as_f64().unwrap() > 0.0);
+    assert!(batch_report["throughput_fields_per_s"].as_f64().unwrap() > 0.0);
+}
+
+#[test]
 fn unknown_subcommand_exits_with_usage_code() {
     let out = run_cli(&["does-not-exist"]);
     assert_eq!(out.status.code(), Some(2));

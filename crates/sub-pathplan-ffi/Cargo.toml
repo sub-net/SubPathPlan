@@ -17,4 +17,4 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
 serde_json = "1"
-sub-pathplan-core = { path = "../sub-pathplan-core", default-features = false, features = ["serde", "std"] }
+sub-pathplan-core = { path = "../sub-pathplan-core", default-features = false, features = ["serde", "std", "simd", "parallel"] }

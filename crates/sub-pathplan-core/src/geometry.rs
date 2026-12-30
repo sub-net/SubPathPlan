@@ -22,6 +22,11 @@ impl<'a> HeadlandChecker<'a> {
         Self { poly, axis_rect }
     }
 
+    #[inline(always)]
+    pub(crate) fn axis_rect(&self) -> Option<[f64; 4]> {
+        self.axis_rect
+    }
+
     #[inline]
     pub(crate) fn signed_distance(&self, p: [f64; 2]) -> f64 {
         if let Some([min_x, max_x, min_y, max_y]) = self.axis_rect {
@@ -52,7 +57,7 @@ impl<'a> HeadlandChecker<'a> {
         signed_distance_to_polygon(p, self.poly)
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn polyline_inside(&self, waypoints: &[[f64; 3]], min_clearance: f64) -> bool {
         if waypoints.is_empty() {
             return false;
@@ -155,7 +160,17 @@ pub(crate) fn wrap_angle(mut a: f64) -> f64 {
 /// Wraps an angle in radians to `[0, 2*pi)`.
 #[inline]
 pub(crate) fn wrap_angle_2pi(a: f64) -> f64 {
-    let mut r = a % TAU;
+    // `a % TAU` is exact; for `|a| < 2*TAU` the single subtraction below is exact too
+    // (Sterbenz lemma), so this skips the `fmod` call with bit-identical results.
+    let mut r = if (TAU..2.0 * TAU).contains(&a) {
+        a - TAU
+    } else if a < -TAU && a > -2.0 * TAU {
+        a + TAU
+    } else if a > -TAU && a < TAU {
+        a
+    } else {
+        a % TAU
+    };
     if r < 0.0 {
         r += TAU;
     }

@@ -93,10 +93,50 @@ pub(crate) fn hypot(x: f64, y: f64) -> f64 {
     libm::hypot(x, y)
 }
 
-/// 4-wide SoA square root enabling LLVM SSE2/AVX2/NEON/`wasm32-simd128` auto-vectorization.
+/// Branchless sign-bit clear (`andps` / `f32.abs` in both `std` and `no_std`).
 #[inline(always)]
-pub(crate) fn sqrt_x4(v: [f64; 4]) -> [f64; 4] {
-    [sqrt(v[0]), sqrt(v[1]), sqrt(v[2]), sqrt(v[3])]
+pub(crate) fn fabs_f32(x: f32) -> f32 {
+    f32::from_bits(x.to_bits() & 0x7FFF_FFFF)
+}
+
+#[cfg(feature = "std")]
+#[inline(always)]
+pub(crate) fn sqrt_f32(x: f32) -> f32 {
+    x.sqrt()
+}
+
+#[cfg(not(feature = "std"))]
+#[inline(always)]
+pub(crate) fn sqrt_f32(x: f32) -> f32 {
+    libm::sqrtf(x)
+}
+
+/// 4-wide SoA `f32` square root: lowers to a single `sqrtps` (SSE2/AVX2), `fsqrt.4s` (NEON),
+/// or `f32x4.sqrt` (WASM SIMD128) — 2× lane width vs `f64` on portable `amd64`.
+#[inline(always)]
+pub(crate) fn sqrt_x4_f32(v: [f32; 4]) -> [f32; 4] {
+    [
+        sqrt_f32(v[0]),
+        sqrt_f32(v[1]),
+        sqrt_f32(v[2]),
+        sqrt_f32(v[3]),
+    ]
+}
+
+/// 8-wide SoA `f32` square root: lowers to a single 256-bit `vsqrtps` under runtime AVX2
+/// (`simd` feature) and two pipelined 128-bit `sqrtps` instructions on baseline SSE2.
+#[inline(always)]
+pub(crate) fn sqrt_x8_f32(v: [f32; 8]) -> [f32; 8] {
+    [
+        sqrt_f32(v[0]),
+        sqrt_f32(v[1]),
+        sqrt_f32(v[2]),
+        sqrt_f32(v[3]),
+        sqrt_f32(v[4]),
+        sqrt_f32(v[5]),
+        sqrt_f32(v[6]),
+        sqrt_f32(v[7]),
+    ]
 }
 
 #[cfg(all(feature = "std", feature = "libm"))]

@@ -10,8 +10,8 @@ use crate::geometry::{
     HeadlandChecker,
 };
 use crate::headland::{
-    headland_turn_from_arena, materialize_headland_transit, plan_headland_turn_arena_checked,
-    plan_headland_turn_checked, DockTransitCache, TransitCost, TurnEval,
+    materialize_headland_transit, materialize_headland_turn_from_spec, plan_headland_turn_checked,
+    plan_headland_turn_spec_checked, DockTransitCache, TransitCost, TurnEval, TurnSpec,
 };
 use crate::math::{atan2, ceil, cos, fabs, hypot, sin, sqrt};
 use crate::types::{
@@ -374,6 +374,7 @@ fn compute_field_bbox(rows: &[RowPolyline]) -> [f64; 4] {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline(always)]
 fn build_task_from_waypoints(
     row_id: u32,
     pass_index: u8,
@@ -489,7 +490,7 @@ fn build_task_from_waypoints(
 
 /// Fast trig-free analytical O(1) turn energy + distance estimator operating on L1-resident
 /// [`CompactTask`] and hoisted [`FastTurnParams`].
-#[inline]
+#[inline(always)]
 fn estimate_turn_cost_fast(
     from: &CompactTask,
     di_a: usize,
@@ -623,7 +624,7 @@ impl PrinsFastScratch {
     }
 
     /// Returns the opposite-direction fast turn costs `(a:F -> b:R, a:R -> b:F)`.
-    #[inline]
+    #[inline(always)]
     fn opp_pair(
         &mut self,
         tasks: &[CompactTask],
@@ -660,6 +661,7 @@ impl PrinsFastScratch {
 /// Uses O(1) prefix-sum subtractions along the two alternating direction chains when no adjacent
 /// same-direction endpoints lie within `40 m`, falling back to the full 2×2 transition DP on
 /// short-row fields. Reuses `scratch` for zero per-candidate heap allocations.
+#[inline(always)]
 fn evaluate_order_prins_fast(
     tasks: &[CompactTask],
     order: &[usize],
@@ -702,8 +704,6 @@ fn evaluate_order_prins_fast(
     scratch.dp_hd[0] = 0.0;
 
     if !has_same_dir {
-        // Flattened alternating-chain tables (chain 0: F,R,F,...; chain 1: R,F,R,...) so each
-        // `(i, j)` sortie slice is two additions on one contiguous 64-byte entry.
         scratch.pos.clear();
         scratch.start.clear();
         scratch.pos.push(ChainPos::default());
@@ -745,7 +745,6 @@ fn evaluate_order_prins_fast(
             }
             let base_hd = dp_hd[i];
             let st = start[i];
-            // Bounds-check-free zipped walk over `j = i+1..=m`.
             let lanes = pos[i + 1..]
                 .iter()
                 .zip(dp_e[i + 1..].iter_mut())
@@ -760,7 +759,6 @@ fn evaluate_order_prins_fast(
                 let s1 = sub_e1 + p.ex_e[1];
                 let shd0 = st.k_hd[0] + p.ahd[0] + p.ex_hd[0];
                 let shd1 = st.k_hd[1] + p.ahd[1] + p.ex_hd[1];
-                // Branch-free chain selection (unpredictable comparisons lower to selects).
                 let f0 = s0 <= lim;
                 let f1 = s1 <= lim;
                 let sc0 = if f0 { s0 + 1e-4 * shd0 } else { f64::INFINITY };
@@ -1023,10 +1021,45 @@ fn refine_order_local_search(
         return order;
     }
 
+    // Compact L1-resident open-addressing memo of directed edge costs.
+    let memo_on = m < (1 << 15);
+    let cap = if memo_on {
+        (m * 16).next_power_of_two().max(512)
+    } else {
+        0
+    };
+    let memo_key: Vec<core::cell::Cell<u32>> = (0..cap).map(|_| core::cell::Cell::new(u32::MAX)).collect();
+    let memo_val: Vec<core::cell::Cell<f64>> = (0..cap).map(|_| core::cell::Cell::new(0.0)).collect();
+    let mask = cap.wrapping_sub(1);
     let edge_cost = |a_idx: usize, da: u8, b_idx: usize, db: u8| -> f64 {
-        let (e, hd) =
-            estimate_turn_cost_fast(&tasks[a_idx], da as usize, &tasks[b_idx], db as usize, tp);
-        e + 1e-3 * hd
+        let compute = || {
+            let (e, hd) = estimate_turn_cost_fast(
+                &tasks[a_idx],
+                da as usize,
+                &tasks[b_idx],
+                db as usize,
+                tp,
+            );
+            e + 1e-3 * hd
+        };
+        if !memo_on {
+            return compute();
+        }
+        let key = ((a_idx as u32) << 17) | ((b_idx as u32) << 2) | ((da as u32) << 1) | db as u32;
+        let mut slot = (key.wrapping_mul(0x9E37_79B1) as usize) & mask;
+        loop {
+            let k = memo_key[slot].get();
+            if k == key {
+                return memo_val[slot].get();
+            }
+            if k == u32::MAX {
+                let v = compute();
+                memo_key[slot].set(key);
+                memo_val[slot].set(v);
+                return v;
+            }
+            slot = (slot + 1) & mask;
+        }
     };
 
     let mut dirs: Vec<u8> = (0..m).map(|k| (k & 1) as u8).collect();
@@ -1230,9 +1263,149 @@ fn refine_order_local_search(
     }
 }
 
-/// Runs exact Joint Direction-Aware Prins Split DP using arena-backed [`TurnEval`]
-/// precomputation (single flat waypoint arena, zero per-turn `Vec` allocs and zero
-/// re-sampling on reconstruction) and O(1) alternating-chain prefix-sum DP when applicable.
+/// Exact turn evaluation plus its compact `Copy` maneuver specification (zero arena writes).
+type SpecTurn = (TurnEval, TurnSpec);
+/// Exact turns between two consecutive rows, indexed `[from_dir][to_dir]`.
+type PairTurns = [[Option<SpecTurn>; 2]; 2];
+
+/// Evaluates the exact headland turns between two consecutive rows (`F->R`, `R->F`, and the
+/// same-direction transitions when the endpoints are within `40 m`) purely in scalar/register
+/// state without allocating or writing waypoint buffers.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn eval_pair_turns(
+    a: &Task,
+    b: &Task,
+    checker: HeadlandChecker<'_>,
+    robot: &RobotProfile,
+    cfg: &PlannerConfig,
+    scratch_wps: &mut Vec<[f64; 3]>,
+    scratch_rev: &mut Vec<bool>,
+) -> (PairTurns, bool) {
+    let dirs = [RowDirection::Forward, RowDirection::Reverse];
+    let mut mat: PairTurns = [[None, None], [None, None]];
+    let mut same = false;
+    // Opposite-direction U-turns first; same-direction transitions only when both U-turns fail
+    // or the endpoints are within `40 m`.
+    for &(di_a, di_b) in &[(0usize, 1usize), (1usize, 0usize), (0usize, 0usize), (1usize, 1usize)] {
+        let da = dirs[di_a];
+        let db = dirs[di_b];
+        let p_exit = a.exit_pose(da);
+        let p_entry = b.entry_pose(db);
+        if di_a == di_b {
+            let has_uturn = mat[0][1].is_some() || mat[1][0].is_some();
+            let dx = p_entry.x_m - p_exit.x_m;
+            let dy = p_entry.y_m - p_exit.y_m;
+            if has_uturn && dx * dx + dy * dy > 1600.0 {
+                continue;
+            }
+        }
+        if let Ok(t) = plan_headland_turn_spec_checked(
+            p_exit,
+            a.exit_z(da),
+            p_entry,
+            b.entry_z(db),
+            checker,
+            robot,
+            cfg,
+            false,
+            scratch_wps,
+            scratch_rev,
+        ) {
+            mat[di_a][di_b] = Some(t);
+            same |= di_a == di_b;
+        }
+    }
+    (mat, same)
+}
+
+/// Named `WithSimd` op for sequential `eval_pair_turns` loop (direct inlining into AVX2+FMA).
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn eval_all_pairs_seq(
+    tasks: &[Task],
+    order: &[usize],
+    checker: HeadlandChecker<'_>,
+    robot: &RobotProfile,
+    cfg: &PlannerConfig,
+    turns: &mut Vec<PairTurns>,
+) -> bool {
+    let mut scratch_wps: Vec<[f64; 3]> = Vec::new();
+    let mut scratch_rev: Vec<bool> = Vec::new();
+    let mut has_same_dir = false;
+    for u in 0..order.len().saturating_sub(1) {
+        let (mat, same) = eval_pair_turns(
+            &tasks[order[u]],
+            &tasks[order[u + 1]],
+            checker,
+            robot,
+            cfg,
+            &mut scratch_wps,
+            &mut scratch_rev,
+        );
+        turns.push(mat);
+        has_same_dir |= same;
+    }
+    has_same_dir
+}
+
+#[cfg(feature = "simd")]
+struct EvalAllPairsOp<'a> {
+    tasks: &'a [Task],
+    order: &'a [usize],
+    checker: HeadlandChecker<'a>,
+    robot: &'a RobotProfile,
+    cfg: &'a PlannerConfig,
+    turns: &'a mut Vec<PairTurns>,
+}
+
+#[cfg(feature = "simd")]
+impl pulp::WithSimd for EvalAllPairsOp<'_> {
+    type Output = bool;
+    #[inline(always)]
+    fn with_simd<S: pulp::Simd>(self, _simd: S) -> bool {
+        eval_all_pairs_seq(
+            self.tasks,
+            self.order,
+            self.checker,
+            self.robot,
+            self.cfg,
+            self.turns,
+        )
+    }
+}
+
+#[cfg(all(feature = "simd", feature = "parallel"))]
+struct EvalOnePairOp<'a> {
+    a: &'a Task,
+    b: &'a Task,
+    checker: HeadlandChecker<'a>,
+    robot: &'a RobotProfile,
+    cfg: &'a PlannerConfig,
+    scratch_wps: &'a mut Vec<[f64; 3]>,
+    scratch_rev: &'a mut Vec<bool>,
+}
+
+#[cfg(all(feature = "simd", feature = "parallel"))]
+impl pulp::WithSimd for EvalOnePairOp<'_> {
+    type Output = (PairTurns, bool);
+    #[inline(always)]
+    fn with_simd<S: pulp::Simd>(self, _simd: S) -> (PairTurns, bool) {
+        eval_pair_turns(
+            self.a,
+            self.b,
+            self.checker,
+            self.robot,
+            self.cfg,
+            self.scratch_wps,
+            self.scratch_rev,
+        )
+    }
+}
+
+/// Runs exact Joint Direction-Aware Prins Split DP using scalar-only [`TurnEval`] + [`TurnSpec`]
+/// precomputation (zero waypoint arena writes during DP), materializing [`HeadlandTurn`]
+/// waypoints only once for the winning sortie turns.
 fn solve_exact_prins_split(
     tasks: &[Task],
     order: &[usize],
@@ -1240,69 +1413,72 @@ fn solve_exact_prins_split(
     usable_wh: f64,
     robot: &RobotProfile,
     cfg: &PlannerConfig,
+    parallel: bool,
 ) -> Result<RawSorties, PlanError> {
     let m = order.len();
     let dirs = [RowDirection::Forward, RowDirection::Reverse];
+    let n_pairs = m.saturating_sub(1);
 
-    // Precompute exact headland turns once per consecutive pair into a single flat waypoint arena.
-    let mut wp_arena: Vec<[f64; 3]> = Vec::with_capacity(m * 128);
-    let mut scratch_wps: Vec<[f64; 3]> = Vec::with_capacity(64);
-    let mut scratch_rev: Vec<bool> = Vec::with_capacity(64);
-    type ArenaTurn = (TurnEval, u32, u32);
-    let mut turns: Vec<[[Option<ArenaTurn>; 2]; 2]> = Vec::with_capacity(m.saturating_sub(1));
+    // Precompute exact scalar headland turns once per consecutive pair (single SIMD dispatch).
+    let mut turns: Vec<PairTurns> = Vec::with_capacity(n_pairs);
     let mut has_same_dir = false;
-    for u in 0..m.saturating_sub(1) {
-        let a = &tasks[order[u]];
-        let b = &tasks[order[u + 1]];
-        let mut mat: [[Option<ArenaTurn>; 2]; 2] = [[None, None], [None, None]];
-        for &(di_a, di_b) in &[(0usize, 1usize), (1usize, 0usize)] {
-            let da = dirs[di_a];
-            let db = dirs[di_b];
-            if let Ok(t) = plan_headland_turn_arena_checked(
-                a.exit_pose(da),
-                a.exit_z(da),
-                b.entry_pose(db),
-                b.entry_z(db),
+    if parallel {
+        #[cfg(feature = "parallel")]
+        {
+            use rayon::prelude::*;
+            let per_pair: Vec<(PairTurns, bool)> = (0..n_pairs)
+                .into_par_iter()
+                .map_init(
+                    || (Vec::new(), Vec::new()),
+                    |(sw, sr), u| {
+                        #[cfg(feature = "simd")]
+                        {
+                            crate::simd::dispatch_simd(EvalOnePairOp {
+                                a: &tasks[order[u]],
+                                b: &tasks[order[u + 1]],
+                                checker,
+                                robot,
+                                cfg,
+                                scratch_wps: sw,
+                                scratch_rev: sr,
+                            })
+                        }
+                        #[cfg(not(feature = "simd"))]
+                        {
+                            eval_pair_turns(
+                                &tasks[order[u]],
+                                &tasks[order[u + 1]],
+                                checker,
+                                robot,
+                                cfg,
+                                sw,
+                                sr,
+                            )
+                        }
+                    },
+                )
+                .collect();
+            for (mat, same) in per_pair {
+                turns.push(mat);
+                has_same_dir |= same;
+            }
+        }
+    } else {
+        #[cfg(feature = "simd")]
+        {
+            has_same_dir = crate::simd::dispatch_simd(EvalAllPairsOp {
+                tasks,
+                order,
                 checker,
                 robot,
                 cfg,
-                false,
-                &mut wp_arena,
-                &mut scratch_wps,
-                &mut scratch_rev,
-            ) {
-                mat[di_a][di_b] = Some(t);
-            }
+                turns: &mut turns,
+            });
         }
-        let has_uturn = mat[0][1].is_some() || mat[1][0].is_some();
-        for &(di_a, di_b) in &[(0usize, 0usize), (1usize, 1usize)] {
-            let da = dirs[di_a];
-            let db = dirs[di_b];
-            let p_exit = a.exit_pose(da);
-            let p_entry = b.entry_pose(db);
-            let dx = p_entry.x_m - p_exit.x_m;
-            let dy = p_entry.y_m - p_exit.y_m;
-            if has_uturn && dx * dx + dy * dy > 1600.0 {
-                continue;
-            }
-            if let Ok(t) = plan_headland_turn_arena_checked(
-                p_exit,
-                a.exit_z(da),
-                p_entry,
-                b.entry_z(db),
-                checker,
-                robot,
-                cfg,
-                false,
-                &mut wp_arena,
-                &mut scratch_wps,
-                &mut scratch_rev,
-            ) {
-                mat[di_a][di_b] = Some(t);
-                has_same_dir = true;
-            }
+        #[cfg(not(feature = "simd"))]
+        {
+            has_same_dir = eval_all_pairs_seq(tasks, order, checker, robot, cfg, &mut turns);
         }
-        turns.push(mat);
     }
 
     let mut dp_e = vec![f64::INFINITY; m + 1];
@@ -1325,7 +1501,7 @@ fn solve_exact_prins_split(
                 pref_e[c][k + 1] = pref_e[c][k] + if d_k == 0 { t.fwd_wh } else { t.rev_wh };
                 if k + 1 < m {
                     let d_next = ((k + 1) ^ c) & 1;
-                    if let Some((ref turn, _, _)) = turns[k][d_k][d_next] {
+                    if let Some((ref turn, _)) = turns[k][d_k][d_next] {
                         pref_te[c][k + 1] = pref_te[c][k] + (turn.energy_wh as f64);
                         pref_thd[c][k + 1] = pref_thd[c][k] + (turn.distance_m as f64);
                         pref_bad[c][k + 1] = pref_bad[c][k];
@@ -1434,7 +1610,7 @@ fn solve_exact_prins_split(
                             if !sub_e[di_prev].is_finite() {
                                 continue;
                             }
-                            if let Some((ref turn, _, _)) = pair_turns[di_prev][di_next] {
+                            if let Some((ref turn, _)) = pair_turns[di_prev][di_next] {
                                 let cand_e = sub_e[di_prev] + (turn.energy_wh as f64) + row_e;
                                 if cand_e < next_e[di_next] {
                                     next_e[di_next] = cand_e;
@@ -1528,7 +1704,7 @@ fn solve_exact_prins_split(
                         if !sub_e[di_prev].is_finite() {
                             continue;
                         }
-                        if let Some((ref turn, _, _)) = pair_turns[di_prev][di_next] {
+                        if let Some((ref turn, _)) = pair_turns[di_prev][di_next] {
                             let cand_e = sub_e[di_prev] + (turn.energy_wh as f64) + row_e;
                             if cand_e < next_e[di_next] {
                                 next_e[di_next] = cand_e;
@@ -1555,11 +1731,20 @@ fn solve_exact_prins_split(
                 None
             } else {
                 let d_prev = chosen_dirs[offset - 1];
-                turns[u - 1][Task::dir_idx(d_prev)][Task::dir_idx(dir)].map(
-                    |(eval, wp_s, wp_e)| {
-                        headland_turn_from_arena(&eval, &wp_arena[wp_s as usize..wp_e as usize])
-                    },
-                )
+                let a = &tasks[order[u - 1]];
+                let b = &tasks[order[u]];
+                turns[u - 1][Task::dir_idx(d_prev)][Task::dir_idx(dir)].map(|(eval, spec)| {
+                    materialize_headland_turn_from_spec(
+                        &eval,
+                        &spec,
+                        a.exit_pose(d_prev),
+                        a.exit_z(d_prev),
+                        b.entry_pose(dir),
+                        b.entry_z(dir),
+                        robot,
+                        cfg,
+                    )
+                })
             };
             sortie_items.push((order[u], dir, turn));
         }
@@ -1917,13 +2102,314 @@ fn materialize_mission_plan(
     }
 }
 
+/// Builds the traversal tasks of one row (whole row, or cross-aisle parts when the whole row
+/// exceeds the battery), appending to `tasks` and `warnings` in deterministic order.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn build_row_tasks(
+    row: &RowPolyline,
+    transit_cache: &mut DockTransitCache,
+    checker: HeadlandChecker<'_>,
+    robot: &RobotProfile,
+    cfg: &PlannerConfig,
+    usable_wh: f64,
+    tasks: &mut Vec<Task>,
+    warnings: &mut Vec<PlanWarning>,
+) -> Result<(), PlanError> {
+    let base_wps = prepare_waypoints(&row.waypoints, cfg.dem.as_ref(), cfg.sample_z_from_dem);
+    let probe = build_task_from_waypoints(
+        row.row_id,
+        1,
+        base_wps,
+        transit_cache,
+        checker,
+        robot,
+        cfg,
+    )?;
+    let req_fwd = probe.dock_to_entry[0].wh + probe.fwd_wh + probe.exit_to_dock[0].wh;
+    let req_rev = probe.dock_to_entry[1].wh + probe.rev_wh + probe.exit_to_dock[1].wh;
+    let min_req = req_fwd.min(req_rev);
+
+    if min_req <= usable_wh + 1e-6 {
+        if row.passes_required == 2 {
+            let mut second = probe.clone();
+            second.pass_index = 2;
+            tasks.push(probe);
+            tasks.push(second);
+        } else {
+            tasks.push(probe);
+        }
+    } else {
+        let base_wps = &probe.fwd_waypoints;
+        let mut split_indices: Vec<usize> = cfg
+            .cross_aisles
+            .iter()
+            .filter(|ca| {
+                ca.row_id == row.row_id
+                    && ca.waypoint_index > 0
+                    && ca.waypoint_index + 1 < base_wps.len()
+            })
+            .map(|ca| ca.waypoint_index)
+            .collect();
+        split_indices.sort_unstable();
+        split_indices.dedup();
+        if split_indices.is_empty() {
+            return Err(PlanError::RowExceedsBattery {
+                row_id: row.row_id,
+                required_wh: min_req as f32,
+                usable_wh: usable_wh as f32,
+            });
+        }
+        let mut part_tasks: Vec<Task> = Vec::with_capacity(split_indices.len() + 1);
+        let mut start = 0usize;
+        for &idx in &split_indices {
+            warnings.push(PlanWarning::RowSplitAtCrossAisle {
+                row_id: row.row_id,
+                waypoint_index: idx,
+            });
+            let task = build_task_from_waypoints(
+                row.row_id,
+                1,
+                base_wps[start..=idx].to_vec(),
+                transit_cache,
+                checker,
+                robot,
+                cfg,
+            )?;
+            let rf = task.dock_to_entry[0].wh + task.fwd_wh + task.exit_to_dock[0].wh;
+            let rr = task.dock_to_entry[1].wh + task.rev_wh + task.exit_to_dock[1].wh;
+            let mr = rf.min(rr);
+            if mr > usable_wh + 1e-6 {
+                return Err(PlanError::RowExceedsBattery {
+                    row_id: row.row_id,
+                    required_wh: mr as f32,
+                    usable_wh: usable_wh as f32,
+                });
+            }
+            part_tasks.push(task);
+            start = idx;
+        }
+        let last_task = build_task_from_waypoints(
+            row.row_id,
+            1,
+            base_wps[start..].to_vec(),
+            transit_cache,
+            checker,
+            robot,
+            cfg,
+        )?;
+        let rf = last_task.dock_to_entry[0].wh + last_task.fwd_wh + last_task.exit_to_dock[0].wh;
+        let rr = last_task.dock_to_entry[1].wh + last_task.rev_wh + last_task.exit_to_dock[1].wh;
+        let mr = rf.min(rr);
+        if mr > usable_wh + 1e-6 {
+            return Err(PlanError::RowExceedsBattery {
+                row_id: row.row_id,
+                required_wh: mr as f32,
+                usable_wh: usable_wh as f32,
+            });
+        }
+        part_tasks.push(last_task);
+
+        for pass in 1..=row.passes_required {
+            for pt in &part_tasks {
+                let mut t = pt.clone();
+                t.pass_index = pass;
+                tasks.push(t);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn build_all_rows_seq(
+    rows: &[RowPolyline],
+    dock_xyz_m: [f64; 3],
+    field_bbox: [f64; 4],
+    checker: HeadlandChecker<'_>,
+    robot: &RobotProfile,
+    cfg: &PlannerConfig,
+    usable_wh: f64,
+    tasks: &mut Vec<Task>,
+    warnings: &mut Vec<PlanWarning>,
+) -> Result<(), PlanError> {
+    let mut transit_cache = DockTransitCache::new(dock_xyz_m, field_bbox, robot, cfg);
+    for row in rows {
+        build_row_tasks(
+            row,
+            &mut transit_cache,
+            checker,
+            robot,
+            cfg,
+            usable_wh,
+            tasks,
+            warnings,
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "simd")]
+struct BuildAllRowsOp<'a> {
+    rows: &'a [RowPolyline],
+    dock_xyz_m: [f64; 3],
+    field_bbox: [f64; 4],
+    checker: HeadlandChecker<'a>,
+    robot: &'a RobotProfile,
+    cfg: &'a PlannerConfig,
+    usable_wh: f64,
+    tasks: &'a mut Vec<Task>,
+    warnings: &'a mut Vec<PlanWarning>,
+}
+
+#[cfg(feature = "simd")]
+impl pulp::WithSimd for BuildAllRowsOp<'_> {
+    type Output = Result<(), PlanError>;
+    #[inline(always)]
+    fn with_simd<S: pulp::Simd>(self, _simd: S) -> Result<(), PlanError> {
+        build_all_rows_seq(
+            self.rows,
+            self.dock_xyz_m,
+            self.field_bbox,
+            self.checker,
+            self.robot,
+            self.cfg,
+            self.usable_wh,
+            self.tasks,
+            self.warnings,
+        )
+    }
+}
+
+#[cfg(all(feature = "simd", feature = "parallel"))]
+struct BuildOneRowOp<'a> {
+    row: &'a RowPolyline,
+    transit_cache: &'a mut DockTransitCache,
+    checker: HeadlandChecker<'a>,
+    robot: &'a RobotProfile,
+    cfg: &'a PlannerConfig,
+    usable_wh: f64,
+    tasks: &'a mut Vec<Task>,
+    warnings: &'a mut Vec<PlanWarning>,
+}
+
+#[cfg(all(feature = "simd", feature = "parallel"))]
+impl pulp::WithSimd for BuildOneRowOp<'_> {
+    type Output = Result<(), PlanError>;
+    #[inline(always)]
+    fn with_simd<S: pulp::Simd>(self, _simd: S) -> Result<(), PlanError> {
+        build_row_tasks(
+            self.row,
+            self.transit_cache,
+            self.checker,
+            self.robot,
+            self.cfg,
+            self.usable_wh,
+            self.tasks,
+            self.warnings,
+        )
+    }
+}
+
+#[inline(always)]
+fn select_best_seed_order(
+    compact_tasks: &[CompactTask],
+    candidates: Vec<Vec<usize>>,
+    usable_wh: f64,
+    tp: &FastTurnParams,
+    prins_scratch: &mut PrinsFastScratch,
+) -> (Vec<usize>, (f64, f64)) {
+    let mut best_fast_score = f64::INFINITY;
+    let mut best_seed_score = (f64::INFINITY, f64::INFINITY);
+    let mut best_seed = candidates[0].clone();
+    for cand in candidates {
+        let (e, hd) =
+            evaluate_order_prins_fast(compact_tasks, &cand, usable_wh, tp, prins_scratch);
+        let sc = e + 1e-4 * hd;
+        if sc < best_fast_score {
+            best_fast_score = sc;
+            best_seed_score = (e, hd);
+            best_seed = cand;
+        }
+    }
+    (best_seed, best_seed_score)
+}
+
+#[cfg(feature = "simd")]
+struct SelectBestSeedOp<'a> {
+    compact_tasks: &'a [CompactTask],
+    candidates: Vec<Vec<usize>>,
+    usable_wh: f64,
+    tp: &'a FastTurnParams,
+    prins_scratch: &'a mut PrinsFastScratch,
+}
+
+#[cfg(feature = "simd")]
+impl pulp::WithSimd for SelectBestSeedOp<'_> {
+    type Output = (Vec<usize>, (f64, f64));
+    #[inline(always)]
+    fn with_simd<S: pulp::Simd>(self, _simd: S) -> (Vec<usize>, (f64, f64)) {
+        select_best_seed_order(
+            self.compact_tasks,
+            self.candidates,
+            self.usable_wh,
+            self.tp,
+            self.prins_scratch,
+        )
+    }
+}
+
+/// Internal execution options (parallelism never changes planner output).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ExecOpts {
+    /// Allow multi-core evaluation for large fields (`parallel` feature, `>= 256` rows).
+    pub(crate) parallel: bool,
+}
+
+impl ExecOpts {
+    pub(crate) const AUTO: Self = Self { parallel: true };
+}
+
+/// Row count from which `plan_mission` evaluates tasks and turns on multiple cores.
+#[cfg(feature = "parallel")]
+const PARALLEL_MIN_ROWS: usize = 256;
+
 /// Plans a battery-bounded multi-sortie field coverage mission.
+///
+/// With the `parallel` feature, fields with `>= 256` rows evaluate tasks and headland turns on
+/// multiple cores; with the `simd` feature, hot kernels use runtime CPU dispatch. Both produce
+/// exactly the same plan as the single-threaded baseline.
 pub fn plan_mission(
     rows: &[RowPolyline],
     headland_boundary: &[[f64; 2]],
     dock_xyz_m: [f64; 3],
     robot: &RobotProfile,
     cfg: &PlannerConfig,
+) -> Result<MissionPlan, PlanError> {
+    plan_mission_with(rows, headland_boundary, dock_xyz_m, robot, cfg, ExecOpts::AUTO)
+}
+
+#[inline]
+fn exec_parallel(exec: ExecOpts, n_rows: usize) -> bool {
+    #[cfg(feature = "parallel")]
+    {
+        exec.parallel && n_rows >= PARALLEL_MIN_ROWS
+    }
+    #[cfg(not(feature = "parallel"))]
+    {
+        let _ = (exec.parallel, n_rows);
+        false
+    }
+}
+
+pub(crate) fn plan_mission_with(
+    rows: &[RowPolyline],
+    headland_boundary: &[[f64; 2]],
+    dock_xyz_m: [f64; 3],
+    robot: &RobotProfile,
+    cfg: &PlannerConfig,
+    exec: ExecOpts,
 ) -> Result<MissionPlan, PlanError> {
     robot.validate()?;
     validate_config(cfg)?;
@@ -1935,111 +2421,80 @@ pub fn plan_mission(
     let usable_wh = robot.usable_battery_wh() as f64;
     let mut warnings: Vec<PlanWarning> = Vec::new();
     let mut tasks: Vec<Task> = Vec::with_capacity(rows.len());
-    let mut transit_cache = DockTransitCache::new(dock_xyz_m, field_bbox, robot, cfg);
 
-    // Build traversal tasks, moving `base_wps` into `probe` without cloning on the common path.
-    for row in rows {
-        let base_wps = prepare_waypoints(&row.waypoints, cfg.dem.as_ref(), cfg.sample_z_from_dem);
-        let probe = build_task_from_waypoints(
-            row.row_id,
-            1,
-            base_wps,
-            &mut transit_cache,
-            checker,
-            robot,
-            cfg,
-        )?;
-        let req_fwd = probe.dock_to_entry[0].wh + probe.fwd_wh + probe.exit_to_dock[0].wh;
-        let req_rev = probe.dock_to_entry[1].wh + probe.rev_wh + probe.exit_to_dock[1].wh;
-        let min_req = req_fwd.min(req_rev);
-
-        if min_req <= usable_wh + 1e-6 {
-            if row.passes_required == 2 {
-                let mut second = probe.clone();
-                second.pass_index = 2;
-                tasks.push(probe);
-                tasks.push(second);
-            } else {
-                tasks.push(probe);
-            }
-        } else {
-            let base_wps = &probe.fwd_waypoints;
-            let mut split_indices: Vec<usize> = cfg
-                .cross_aisles
-                .iter()
-                .filter(|ca| {
-                    ca.row_id == row.row_id
-                        && ca.waypoint_index > 0
-                        && ca.waypoint_index + 1 < base_wps.len()
-                })
-                .map(|ca| ca.waypoint_index)
+    let use_parallel = exec_parallel(exec, rows.len());
+    if use_parallel {
+        #[cfg(feature = "parallel")]
+        {
+            use rayon::prelude::*;
+            type RowTasksResult = Result<(Vec<Task>, Vec<PlanWarning>), PlanError>;
+            let per_row: Vec<RowTasksResult> = rows
+                .par_iter()
+                .map_init(
+                    || DockTransitCache::new(dock_xyz_m, field_bbox, robot, cfg),
+                    |cache, row| {
+                        let mut t = Vec::with_capacity(2);
+                        let mut w = Vec::new();
+                        let res = {
+                            #[cfg(feature = "simd")]
+                            {
+                                crate::simd::dispatch_simd(BuildOneRowOp {
+                                    row,
+                                    transit_cache: cache,
+                                    checker,
+                                    robot,
+                                    cfg,
+                                    usable_wh,
+                                    tasks: &mut t,
+                                    warnings: &mut w,
+                                })
+                            }
+                            #[cfg(not(feature = "simd"))]
+                            {
+                                build_row_tasks(
+                                    row, cache, checker, robot, cfg, usable_wh, &mut t, &mut w,
+                                )
+                            }
+                        };
+                        res.map(|()| (t, w))
+                    },
+                )
                 .collect();
-            split_indices.sort_unstable();
-            split_indices.dedup();
-            if split_indices.is_empty() {
-                return Err(PlanError::RowExceedsBattery {
-                    row_id: row.row_id,
-                    required_wh: min_req as f32,
-                    usable_wh: usable_wh as f32,
-                });
+            // Report the first error in row order (identical to the sequential path).
+            for r in per_row {
+                let (t, w) = r?;
+                tasks.extend(t);
+                warnings.extend(w);
             }
-            let mut part_tasks: Vec<Task> = Vec::with_capacity(split_indices.len() + 1);
-            let mut start = 0usize;
-            for &idx in &split_indices {
-                warnings.push(PlanWarning::RowSplitAtCrossAisle {
-                    row_id: row.row_id,
-                    waypoint_index: idx,
-                });
-                let task = build_task_from_waypoints(
-                    row.row_id,
-                    1,
-                    base_wps[start..=idx].to_vec(),
-                    &mut transit_cache,
-                    checker,
-                    robot,
-                    cfg,
-                )?;
-                let rf = task.dock_to_entry[0].wh + task.fwd_wh + task.exit_to_dock[0].wh;
-                let rr = task.dock_to_entry[1].wh + task.rev_wh + task.exit_to_dock[1].wh;
-                let mr = rf.min(rr);
-                if mr > usable_wh + 1e-6 {
-                    return Err(PlanError::RowExceedsBattery {
-                        row_id: row.row_id,
-                        required_wh: mr as f32,
-                        usable_wh: usable_wh as f32,
-                    });
-                }
-                part_tasks.push(task);
-                start = idx;
-            }
-            let last_task = build_task_from_waypoints(
-                row.row_id,
-                1,
-                base_wps[start..].to_vec(),
-                &mut transit_cache,
+        }
+    } else {
+        #[cfg(feature = "simd")]
+        {
+            crate::simd::dispatch_simd(BuildAllRowsOp {
+                rows,
+                dock_xyz_m,
+                field_bbox,
                 checker,
                 robot,
                 cfg,
+                usable_wh,
+                tasks: &mut tasks,
+                warnings: &mut warnings,
+            })?;
+        }
+        #[cfg(not(feature = "simd"))]
+        {
+            build_all_rows_seq(
+                rows,
+                dock_xyz_m,
+                field_bbox,
+                checker,
+                robot,
+                cfg,
+                usable_wh,
+                &mut tasks,
+                &mut warnings,
             )?;
-            let rf = last_task.dock_to_entry[0].wh + last_task.fwd_wh + last_task.exit_to_dock[0].wh;
-            let rr = last_task.dock_to_entry[1].wh + last_task.rev_wh + last_task.exit_to_dock[1].wh;
-            let mr = rf.min(rr);
-            if mr > usable_wh + 1e-6 {
-                return Err(PlanError::RowExceedsBattery {
-                    row_id: row.row_id,
-                    required_wh: mr as f32,
-                    usable_wh: usable_wh as f32,
-                });
-            }
-            part_tasks.push(last_task);
-
-            for pass in 1..=row.passes_required {
-                for pt in &part_tasks {
-                    let mut t = pt.clone();
-                    t.pass_index = pass;
-                    tasks.push(t);
-                }
-            }
         }
     }
 
@@ -2071,24 +2526,28 @@ pub fn plan_mission(
             let mut prins_scratch = PrinsFastScratch::with_capacity(tasks.len());
             prins_scratch.set_spatial_rank(&spatial);
 
-            let mut best_fast_score = f64::INFINITY;
-            let mut best_seed_score = (f64::INFINITY, f64::INFINITY);
-            let mut best_seed = candidates[0].clone();
-            for cand in candidates {
-                let (e, hd) = evaluate_order_prins_fast(
-                    &compact_tasks,
-                    &cand,
-                    usable_wh,
-                    &tp,
-                    &mut prins_scratch,
-                );
-                let sc = e + 1e-4 * hd;
-                if sc < best_fast_score {
-                    best_fast_score = sc;
-                    best_seed_score = (e, hd);
-                    best_seed = cand;
+            let (best_seed, best_seed_score) = {
+                #[cfg(feature = "simd")]
+                {
+                    crate::simd::dispatch_simd(SelectBestSeedOp {
+                        compact_tasks: &compact_tasks,
+                        candidates,
+                        usable_wh,
+                        tp: &tp,
+                        prins_scratch: &mut prins_scratch,
+                    })
                 }
-            }
+                #[cfg(not(feature = "simd"))]
+                {
+                    select_best_seed_order(
+                        &compact_tasks,
+                        candidates,
+                        usable_wh,
+                        &tp,
+                        &mut prins_scratch,
+                    )
+                }
+            };
             let refined = refine_order_local_search(
                 &compact_tasks,
                 best_seed,
@@ -2098,7 +2557,15 @@ pub fn plan_mission(
                 cfg,
                 &mut prins_scratch,
             );
-            solve_exact_prins_split(&tasks, &refined, checker, usable_wh, robot, cfg)?
+            solve_exact_prins_split(
+                &tasks,
+                &refined,
+                checker,
+                usable_wh,
+                robot,
+                cfg,
+                use_parallel,
+            )?
         }
     };
 
