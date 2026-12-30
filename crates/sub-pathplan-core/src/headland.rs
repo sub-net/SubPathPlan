@@ -2,7 +2,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::f64::consts::{PI, TAU};
 
-use crate::energy::{evaluate_polyline, evaluate_segment_energy, headland_scrub_energy_wh};
+use crate::energy::{evaluate_segment_energy, headland_scrub_energy_wh};
 use crate::geometry::{
     angle_diff, dist_2d, heading_2d, max_polyline_curvature, wrap_angle, wrap_angle_2pi,
     HeadlandChecker,
@@ -139,31 +139,44 @@ fn candidate_matches_goal(start: Pose2D, goal: Pose2D, segs: &[MotionSegment], r
     dx * dx + dy * dy <= 1e-6 && ang_err <= 1e-3
 }
 
-/// Samples a sequence of motion segments into 3D waypoints and per-edge reverse flags
-/// using precomputed arc centers and rotational recurrence (2 trig calls per arc).
-///
-/// Uses a tight initial/final micro-step on boundary arcs so even the first and last discrete chords
-/// match the exact analytical entry/exit tangents within `< 0.005 rad`.
+/// Scalar evaluation of a headland turn without retaining sampled waypoints.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TurnEval {
+    pub(crate) kind: TurnKind,
+    pub(crate) distance_m: f32,
+    pub(crate) reverse_distance_m: f32,
+    pub(crate) duration_s: f32,
+    pub(crate) energy_wh: f32,
+    pub(crate) total_turn_angle_rad: f32,
+    pub(crate) max_curvature_inv_m: f32,
+    pub(crate) max_long_slope_pct: f32,
+    pub(crate) max_cross_slope_pct: f32,
+    pub(crate) uses_reverse: bool,
+}
+
+/// Samples a sequence of motion segments into reusable buffers (`wp[2]` temporarily holds
+/// cumulative arc length `s`; no DEM calls are performed here so out-of-headland candidates
+/// are rejected before any elevation lookups). Returns `(total_len, end_pose)`.
 #[allow(clippy::too_many_arguments)]
-fn sample_motion_segments(
+fn sample_motion_segments_xy_into(
     start: Pose2D,
-    exit_z_m: f64,
-    entry_z_m: f64,
     segs: &[MotionSegment],
     r: f64,
     step_m: f64,
-    dem: Option<&DemGrid>,
     track_reverse: bool,
-) -> (Vec<[f64; 3]>, Vec<bool>) {
+    waypoints: &mut Vec<[f64; 3]>,
+    edge_rev: &mut Vec<bool>,
+) -> (f64, Pose2D) {
     let total_len: f64 = segs.iter().map(|s| s.length_m).sum();
+    waypoints.clear();
+    edge_rev.clear();
     let est_pts = ((total_len / step_m.max(0.25)) as usize) + 8;
-    // Temporarily store cumulative arc length `s` in `wp[2]`, then fill `z` in-place.
-    let mut waypoints: Vec<[f64; 3]> = Vec::with_capacity(est_pts);
-    let mut edge_rev: Vec<bool> = if track_reverse {
-        Vec::with_capacity(est_pts)
-    } else {
-        Vec::new()
-    };
+    if waypoints.capacity() < est_pts {
+        waypoints.reserve(est_pts - waypoints.len());
+    }
+    if track_reverse && edge_rev.capacity() < est_pts {
+        edge_rev.reserve(est_pts - edge_rev.len());
+    }
 
     waypoints.push([start.x_m, start.y_m, 0.0]);
 
@@ -236,17 +249,19 @@ fn sample_motion_segments(
                 let need_start_micro = Some(seg_idx) == first_active && micro_s < seg.length_m;
                 let need_end_micro = Some(seg_idx) == last_active && micro_s < seg.length_m;
 
-                let interior_start = if need_start_micro {
+                let (interior_start, mut ct, mut st) = if need_start_micro {
                     let th = cur_pose.heading_rad + omega * micro_s;
+                    let c_m = cos(th);
+                    let s_m = sin(th);
                     push_xy(
-                        cx + sign * r * sin(th),
-                        cy - sign * r * cos(th),
+                        cx + sign * r * s_m,
+                        cy - sign * r * c_m,
                         s_acc + micro_s,
                         seg.reverse,
                     );
-                    micro_s
+                    (micro_s, c_m, s_m)
                 } else {
-                    0.0
+                    (0.0, c0, s0)
                 };
                 let interior_end =
                     if need_end_micro && seg.length_m - micro_s > interior_start + 1e-6 {
@@ -262,9 +277,6 @@ fn sample_motion_segments(
                     let dth = omega * ds;
                     let cd = cos(dth);
                     let sd = sin(dth);
-                    let th_start = cur_pose.heading_rad + omega * interior_start;
-                    let mut ct = cos(th_start);
-                    let mut st = sin(th_start);
                     for k in 1..=n {
                         let next_c = ct * cd - st * sd;
                         let next_s = st * cd + ct * sd;
@@ -281,8 +293,13 @@ fn sample_motion_segments(
                     }
                 }
                 let end_th = cur_pose.heading_rad + omega * seg.length_m;
-                let end_x = cx + sign * r * sin(end_th);
-                let end_y = cy - sign * r * cos(end_th);
+                let (end_c, end_s) = if last_s < seg.length_m - 1e-7 {
+                    (cos(end_th), sin(end_th))
+                } else {
+                    (ct, st)
+                };
+                let end_x = cx + sign * r * end_s;
+                let end_y = cy - sign * r * end_c;
                 if last_s < seg.length_m - 1e-7 {
                     push_xy(end_x, end_y, s_acc + seg.length_m, seg.reverse);
                 }
@@ -296,6 +313,16 @@ fn sample_motion_segments(
         s_acc += seg.length_m;
     }
 
+    (total_len, cur_pose)
+}
+
+fn fill_waypoint_z(
+    waypoints: &mut [[f64; 3]],
+    exit_z_m: f64,
+    entry_z_m: f64,
+    total_len: f64,
+    dem: Option<&DemGrid>,
+) {
     let n = waypoints.len();
     for (i, wp) in waypoints.iter_mut().enumerate() {
         let s_here = wp[2];
@@ -312,7 +339,6 @@ fn sample_motion_segments(
             exit_z_m
         };
     }
-    (waypoints, edge_rev)
 }
 
 fn generate_dubins_csc(start: Pose2D, goal: Pose2D, r: f64, out: &mut CandBuf) {
@@ -358,9 +384,7 @@ fn generate_dubins_csc(start: Pose2D, goal: Pose2D, r: f64, out: &mut CandBuf) {
                 reverse: false,
             },
         ];
-        if candidate_matches_goal(start, goal, &segs, r) {
-            out.push(TurnKind::DubinsLsl, segs);
-        }
+        out.push(TurnKind::DubinsLsl, segs);
     }
 
     // RSR
@@ -387,9 +411,7 @@ fn generate_dubins_csc(start: Pose2D, goal: Pose2D, r: f64, out: &mut CandBuf) {
                 reverse: false,
             },
         ];
-        if candidate_matches_goal(start, goal, &segs, r) {
-            out.push(TurnKind::DubinsRsr, segs);
-        }
+        out.push(TurnKind::DubinsRsr, segs);
     }
 
     // LSR
@@ -416,9 +438,7 @@ fn generate_dubins_csc(start: Pose2D, goal: Pose2D, r: f64, out: &mut CandBuf) {
                 reverse: false,
             },
         ];
-        if candidate_matches_goal(start, goal, &segs, r) {
-            out.push(TurnKind::DubinsLsr, segs);
-        }
+        out.push(TurnKind::DubinsLsr, segs);
     }
 
     // RSL
@@ -445,9 +465,7 @@ fn generate_dubins_csc(start: Pose2D, goal: Pose2D, r: f64, out: &mut CandBuf) {
                 reverse: false,
             },
         ];
-        if candidate_matches_goal(start, goal, &segs, r) {
-            out.push(TurnKind::DubinsRsl, segs);
-        }
+        out.push(TurnKind::DubinsRsl, segs);
     }
 }
 
@@ -501,9 +519,7 @@ fn generate_omega_ccc(start: Pose2D, goal: Pose2D, r: f64, out: &mut CandBuf) {
                         reverse: false,
                     },
                 ];
-                if candidate_matches_goal(start, goal, &segs, r) {
-                    out.push(TurnKind::OmegaBulb, segs);
-                }
+                out.push(TurnKind::OmegaBulb, segs);
             }
         }
     }
@@ -555,9 +571,7 @@ fn generate_omega_ccc(start: Pose2D, goal: Pose2D, r: f64, out: &mut CandBuf) {
                         reverse: false,
                     },
                 ];
-                if candidate_matches_goal(start, goal, &segs, r) {
-                    out.push(TurnKind::OmegaBulb, segs);
-                }
+                out.push(TurnKind::OmegaBulb, segs);
             }
         }
     }
@@ -742,33 +756,307 @@ fn generate_fishtail_k_turns(start: Pose2D, goal: Pose2D, r: f64, out: &mut Cand
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn evaluate_turn_candidate(
-    kind: TurnKind,
-    start: Pose2D,
+/// Evaluates a forward-only turn polyline in a single fused 4-wide SoA DEM + terramechanics pass.
+/// `waypoints[k][2]` initially holds arc length `s` and is overwritten with exact elevation `z`.
+fn eval_forward_turn_fused(
+    waypoints: &mut [[f64; 3]],
     exit_z_m: f64,
     entry_z_m: f64,
-    segs: &[MotionSegment],
+    total_len: f64,
+    robot: &RobotProfile,
+    dem: Option<&DemGrid>,
+) -> Result<(f64, f64, f64, f64, f64), SegmentHazard> {
+    let n = waypoints.len();
+    if n < 2 {
+        return Ok((0.0, 0.0, 0.0, 0.0, 0.0));
+    }
+
+    let mass = robot.mass_kg as f64;
+    let c_rr = robot.rolling_coeff as f64;
+    let v = (robot.headland_speed_m_s as f64).max(1e-6);
+    let inv_v = 1.0 / v;
+    let inv_drive = 1.0 / (robot.drive_efficiency as f64);
+    let regen = robot.regen_efficiency as f64;
+    let aux = robot.aux_power_w as f64;
+    let mg_v = mass * crate::types::GRAVITY_M_S2 * v;
+    let max_long_lim = (robot.max_long_slope_pct as f64) + 1e-6;
+    let max_cross_lim = (robot.max_cross_slope_pct as f64) + 1e-6;
+    let inv_3600 = 1.0 / 3600.0;
+
+    let mut total_dist = 0.0;
+    let mut total_dur = 0.0;
+    let mut total_wh = 0.0;
+    let mut max_long = 0.0_f64;
+    let mut max_cross = 0.0_f64;
+
+    let mut prev_x = waypoints[0][0];
+    let mut prev_y = waypoints[0][1];
+    let mut prev_z = exit_z_m;
+    let (mut prev_gx, mut prev_gy) = if let Some(grid) = dem {
+        let (_, gx, gy) = grid.sample_elev_and_grad(prev_x, prev_y);
+        (gx, gy)
+    } else {
+        (0.0, 0.0)
+    };
+    waypoints[0][2] = exit_z_m;
+
+    let mut k = 1usize;
+    while k + 3 < n {
+        let mut xs = [0.0_f64; 4];
+        let mut ys = [0.0_f64; 4];
+        let mut ss = [0.0_f64; 4];
+        for lane in 0..4 {
+            let wp = waypoints[k + lane];
+            xs[lane] = wp[0];
+            ys[lane] = wp[1];
+            ss[lane] = wp[2];
+        }
+        let (mut zs, gxs, gys) = if let Some(grid) = dem {
+            grid.sample_elev_and_grad_x4(xs, ys)
+        } else {
+            let mut lz = [exit_z_m; 4];
+            if total_len > 1e-9 {
+                let inv_tl = 1.0 / total_len;
+                let dz_tot = entry_z_m - exit_z_m;
+                for lane in 0..4 {
+                    lz[lane] = exit_z_m + (ss[lane] * inv_tl).clamp(0.0, 1.0) * dz_tot;
+                }
+            }
+            (lz, [0.0; 4], [0.0; 4])
+        };
+        if k + 3 == n - 1 {
+            zs[3] = entry_z_m;
+        }
+        for lane in 0..4 {
+            waypoints[k + lane][2] = zs[lane];
+        }
+
+        let px = [prev_x, xs[0], xs[1], xs[2]];
+        let py = [prev_y, ys[0], ys[1], ys[2]];
+        let pz = [prev_z, zs[0], zs[1], zs[2]];
+        let pgx = [prev_gx, gxs[0], gxs[1], gxs[2]];
+        let pgy = [prev_gy, gys[0], gys[1], gys[2]];
+
+        let mut dxs = [0.0_f64; 4];
+        let mut dys = [0.0_f64; 4];
+        let mut dzs = [0.0_f64; 4];
+        let mut horiz2 = [0.0_f64; 4];
+        let mut len2 = [0.0_f64; 4];
+        for lane in 0..4 {
+            let dx = xs[lane] - px[lane];
+            let dy = ys[lane] - py[lane];
+            let dz = zs[lane] - pz[lane];
+            dxs[lane] = dx;
+            dys[lane] = dy;
+            dzs[lane] = dz;
+            let h2 = dx * dx + dy * dy;
+            horiz2[lane] = h2;
+            len2[lane] = h2 + dz * dz;
+        }
+        let ds_horiz = sqrt_x4(horiz2);
+        let dss = sqrt_x4(len2);
+
+        for lane in 0..4 {
+            let s = dss[lane];
+            let sh = ds_horiz[lane];
+            let cross_pct = if sh > 1e-9 && dem.is_some() {
+                let gx = 0.5 * (pgx[lane] + gxs[lane]);
+                let gy = 0.5 * (pgy[lane] + gys[lane]);
+                let inv_h = 1.0 / sh;
+                100.0 * (gx * (-dys[lane] * inv_h) + gy * (dxs[lane] * inv_h))
+            } else {
+                0.0
+            };
+            let abs_c = fabs(cross_pct);
+            if s <= 1e-12 {
+                if abs_c > max_cross_lim {
+                    return Err(SegmentHazard::SlopeExceeded {
+                        long_slope_pct: 0.0,
+                        max_long_slope_pct: robot.max_long_slope_pct,
+                        cross_slope_pct: cross_pct as f32,
+                        max_cross_slope_pct: robot.max_cross_slope_pct,
+                    });
+                }
+                if abs_c > max_cross {
+                    max_cross = abs_c;
+                }
+                continue;
+            }
+            let long_pct = if sh > 1e-12 {
+                100.0 * dzs[lane] / sh
+            } else {
+                f64::INFINITY
+            };
+            let abs_l = fabs(long_pct);
+            if abs_l > max_long_lim || abs_c > max_cross_lim {
+                return Err(SegmentHazard::SlopeExceeded {
+                    long_slope_pct: long_pct as f32,
+                    max_long_slope_pct: robot.max_long_slope_pct,
+                    cross_slope_pct: cross_pct as f32,
+                    max_cross_slope_pct: robot.max_cross_slope_pct,
+                });
+            }
+            let inv_s = 1.0 / s;
+            let p_mech = mg_v * (c_rr * (sh * inv_s) + (dzs[lane] * inv_s));
+            let p_drive = if p_mech >= 0.0 {
+                p_mech * inv_drive
+            } else {
+                p_mech * regen
+            };
+            let dur = s * inv_v;
+            total_dist += s;
+            total_dur += dur;
+            total_wh += (p_drive + aux).max(0.0) * dur * inv_3600;
+            if abs_l > max_long {
+                max_long = abs_l;
+            }
+            if abs_c > max_cross {
+                max_cross = abs_c;
+            }
+        }
+        prev_x = xs[3];
+        prev_y = ys[3];
+        prev_z = zs[3];
+        prev_gx = gxs[3];
+        prev_gy = gys[3];
+        k += 4;
+    }
+
+    while k < n {
+        let wp = waypoints[k];
+        let x = wp[0];
+        let y = wp[1];
+        let is_last = k == n - 1;
+        let (z, gx_cur, gy_cur) = if let Some(grid) = dem {
+            let (gz, gx, gy) = grid.sample_elev_and_grad(x, y);
+            (if is_last { entry_z_m } else { gz }, gx, gy)
+        } else {
+            let lz = if is_last {
+                entry_z_m
+            } else if total_len > 1e-9 {
+                exit_z_m + (wp[2] / total_len).clamp(0.0, 1.0) * (entry_z_m - exit_z_m)
+            } else {
+                exit_z_m
+            };
+            (lz, 0.0, 0.0)
+        };
+        waypoints[k][2] = z;
+
+        let dx = x - prev_x;
+        let dy = y - prev_y;
+        let dz = z - prev_z;
+        let sh = sqrt(dx * dx + dy * dy);
+        let s = sqrt(sh * sh + dz * dz);
+        let cross_pct = if sh > 1e-9 && dem.is_some() {
+            let gx = 0.5 * (prev_gx + gx_cur);
+            let gy = 0.5 * (prev_gy + gy_cur);
+            let inv_h = 1.0 / sh;
+            100.0 * (gx * (-dy * inv_h) + gy * (dx * inv_h))
+        } else {
+            0.0
+        };
+        let abs_c = fabs(cross_pct);
+        if s <= 1e-12 {
+            if abs_c > max_cross_lim {
+                return Err(SegmentHazard::SlopeExceeded {
+                    long_slope_pct: 0.0,
+                    max_long_slope_pct: robot.max_long_slope_pct,
+                    cross_slope_pct: cross_pct as f32,
+                    max_cross_slope_pct: robot.max_cross_slope_pct,
+                });
+            }
+            if abs_c > max_cross {
+                max_cross = abs_c;
+            }
+        } else {
+            let long_pct = if sh > 1e-12 {
+                100.0 * dz / sh
+            } else {
+                f64::INFINITY
+            };
+            let abs_l = fabs(long_pct);
+            if abs_l > max_long_lim || abs_c > max_cross_lim {
+                return Err(SegmentHazard::SlopeExceeded {
+                    long_slope_pct: long_pct as f32,
+                    max_long_slope_pct: robot.max_long_slope_pct,
+                    cross_slope_pct: cross_pct as f32,
+                    max_cross_slope_pct: robot.max_cross_slope_pct,
+                });
+            }
+            let inv_s = 1.0 / s;
+            let p_mech = mg_v * (c_rr * (sh * inv_s) + (dz * inv_s));
+            let p_drive = if p_mech >= 0.0 {
+                p_mech * inv_drive
+            } else {
+                p_mech * regen
+            };
+            let dur = s * inv_v;
+            total_dist += s;
+            total_dur += dur;
+            total_wh += (p_drive + aux).max(0.0) * dur * inv_3600;
+            if abs_l > max_long {
+                max_long = abs_l;
+            }
+            if abs_c > max_cross {
+                max_cross = abs_c;
+            }
+        }
+        prev_x = x;
+        prev_y = y;
+        prev_z = z;
+        prev_gx = gx_cur;
+        prev_gy = gy_cur;
+        k += 1;
+    }
+
+    Ok((total_dist, total_dur, total_wh, max_long, max_cross))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_turn_candidate_into(
+    kind: TurnKind,
+    start: Pose2D,
+    goal: Pose2D,
+    exit_z_m: f64,
+    entry_z_m: f64,
+    segs: [MotionSegment; 3],
+    check_goal: bool,
     checker: HeadlandChecker<'_>,
     effective_clearance: f64,
     robot: &RobotProfile,
     cfg: &PlannerConfig,
-) -> Result<HeadlandTurn, SegmentHazard> {
+    waypoints: &mut Vec<[f64; 3]>,
+    edge_rev: &mut Vec<bool>,
+) -> Result<TurnEval, SegmentHazard> {
     let r = robot.min_turn_radius_m as f64;
     let step_m = (cfg.arc_sample_step_m as f64).clamp(0.1, 2.0);
     let has_reverse = segs.iter().any(|s| s.reverse && s.length_m > 1e-7);
-    let (waypoints, edge_rev) = sample_motion_segments(
+    let (total_len, end_pose) = sample_motion_segments_xy_into(
         start,
-        exit_z_m,
-        entry_z_m,
-        segs,
+        &segs,
         r,
         step_m,
-        cfg.dem.as_ref(),
         has_reverse,
+        waypoints,
+        edge_rev,
     );
 
-    if !checker.polyline_inside(&waypoints, effective_clearance) {
+    if check_goal {
+        let dx = end_pose.x_m - goal.x_m;
+        let dy = end_pose.y_m - goal.y_m;
+        let ang_err = fabs(angle_diff(end_pose.heading_rad, goal.heading_rad));
+        if dx * dx + dy * dy > 1e-6 || ang_err > 1e-3 {
+            return Err(SegmentHazard::SlopeExceeded {
+                long_slope_pct: f32::NAN,
+                max_long_slope_pct: robot.max_long_slope_pct,
+                cross_slope_pct: f32::NAN,
+                max_cross_slope_pct: robot.max_cross_slope_pct,
+            });
+        }
+    }
+
+    // Reject out-of-headland turns BEFORE any DEM lookups.
+    if !checker.polyline_inside(waypoints, effective_clearance) {
         return Err(SegmentHazard::SlopeExceeded {
             long_slope_pct: f32::NAN,
             max_long_slope_pct: robot.max_long_slope_pct,
@@ -780,11 +1068,17 @@ fn evaluate_turn_candidate(
     let rev_pen = (cfg.reverse_penalty_factor as f64).max(1.0);
 
     let (total_dist, rev_dist, mut total_dur, mut total_wh, max_long, max_cross) = if !has_reverse {
-        // Fast vectorized 4-wide path for all forward-only turns (Dubins / Omega).
-        let ev = evaluate_polyline(&waypoints, robot.headland_speed_m_s, cfg.dem.as_ref(), robot)
-            .map_err(|(_, h)| h)?;
-        (ev.dist, 0.0_f64, ev.dur, ev.wh, ev.max_long, ev.max_cross)
+        let (td, tdur, twh, ml, mc) = eval_forward_turn_fused(
+            waypoints,
+            exit_z_m,
+            entry_z_m,
+            total_len,
+            robot,
+            cfg.dem.as_ref(),
+        )?;
+        (td, 0.0_f64, tdur, twh, ml, mc)
     } else {
+        fill_waypoint_z(waypoints, exit_z_m, entry_z_m, total_len, cfg.dem.as_ref());
         let mut td = 0.0;
         let mut rd = 0.0;
         let mut tdur = 0.0;
@@ -837,7 +1131,7 @@ fn evaluate_turn_candidate(
 
     let mut total_angle = 0.0;
     let mut has_arc = false;
-    for s in segs {
+    for s in &segs {
         if !matches!(s.kind, MotionKind::Straight) && s.length_m > 1e-7 {
             total_angle += s.length_m / r;
             has_arc = true;
@@ -857,16 +1151,15 @@ fn evaluate_turn_candidate(
     // All sampled points lie analytically on circles of radius `r` and straight tangents,
     // so curvature is exact `1/r` (or `0` for straight-only) for forward-only curves.
     let max_curv = if uses_reverse {
-        max_polyline_curvature(&waypoints, true)
+        max_polyline_curvature(waypoints, true)
     } else if has_arc {
         1.0 / r
     } else {
         0.0
     };
 
-    Ok(HeadlandTurn {
+    Ok(TurnEval {
         kind,
-        waypoints,
         distance_m: total_dist as f32,
         reverse_distance_m: rev_dist as f32,
         duration_s: total_dur as f32,
@@ -922,6 +1215,62 @@ pub(crate) fn plan_headland_turn_checked(
     cfg: &PlannerConfig,
     force_fishtail: bool,
 ) -> Result<HeadlandTurn, PlanError> {
+    let mut arena = Vec::with_capacity(48);
+    let mut scratch_wps = Vec::with_capacity(48);
+    let mut scratch_rev = Vec::new();
+    let (eval, wp_start, wp_end) = plan_headland_turn_arena_checked(
+        exit_pose,
+        exit_z_m,
+        entry_pose,
+        entry_z_m,
+        checker,
+        robot,
+        cfg,
+        force_fishtail,
+        &mut arena,
+        &mut scratch_wps,
+        &mut scratch_rev,
+    )?;
+    Ok(headland_turn_from_arena(&eval, &arena[wp_start as usize..wp_end as usize]))
+}
+
+/// Converts a [`TurnEval`] and its pre-evaluated arena waypoint slice into a [`HeadlandTurn`]
+/// with zero re-sampling or DEM lookups.
+#[inline]
+pub(crate) fn headland_turn_from_arena(eval: &TurnEval, wps: &[[f64; 3]]) -> HeadlandTurn {
+    HeadlandTurn {
+        kind: eval.kind,
+        waypoints: wps.to_vec(),
+        distance_m: eval.distance_m,
+        reverse_distance_m: eval.reverse_distance_m,
+        duration_s: eval.duration_s,
+        energy_wh: eval.energy_wh,
+        total_turn_angle_rad: eval.total_turn_angle_rad,
+        max_curvature_inv_m: eval.max_curvature_inv_m,
+        max_long_slope_pct: eval.max_long_slope_pct,
+        max_cross_slope_pct: eval.max_cross_slope_pct,
+        uses_reverse: eval.uses_reverse,
+    }
+}
+
+/// Evaluates the optimal headland turn into reusable scratch buffers and appends only the
+/// winning turn's already-sampled `[x, y, z]` waypoints to `arena`, returning
+/// `(TurnEval, wp_start, wp_end)`. Eliminates per-turn `Vec` allocations during Prins DP AND
+/// avoids re-sampling/DEM-evaluating winning turns on reconstruction.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_headland_turn_arena_checked(
+    exit_pose: Pose2D,
+    exit_z_m: f64,
+    entry_pose: Pose2D,
+    entry_z_m: f64,
+    checker: HeadlandChecker<'_>,
+    robot: &RobotProfile,
+    cfg: &PlannerConfig,
+    force_fishtail: bool,
+    arena: &mut Vec<[f64; 3]>,
+    scratch_wps: &mut Vec<[f64; 3]>,
+    scratch_rev: &mut Vec<bool>,
+) -> Result<(TurnEval, u32, u32), PlanError> {
     let d_exit = checker.signed_distance([exit_pose.x_m, exit_pose.y_m]);
     let d_entry = checker.signed_distance([entry_pose.x_m, entry_pose.y_m]);
     if d_exit < -1e-6 || d_entry < -1e-6 {
@@ -938,7 +1287,7 @@ pub(crate) fn plan_headland_turn_checked(
 
     let r = robot.min_turn_radius_m as f64;
     if r <= 1e-9 {
-        return plan_skid_steer_turn(
+        let eval = plan_skid_steer_turn_eval(
             exit_pose,
             exit_z_m,
             entry_pose,
@@ -947,17 +1296,19 @@ pub(crate) fn plan_headland_turn_checked(
             req_clearance,
             robot,
             cfg,
-        );
+            scratch_wps,
+        )?;
+        let s = arena.len() as u32;
+        arena.extend_from_slice(scratch_wps);
+        return Ok((eval, s, arena.len() as u32));
     }
 
-    let mut best_forward: Option<HeadlandTurn> = None;
-    let mut best_reverse: Option<HeadlandTurn> = None;
+    let mut best_forward: Option<(TurnEval, u32, u32)> = None;
+    let mut best_reverse: Option<(TurnEval, u32, u32)> = None;
     let mut saw_hazard: Option<SegmentHazard> = None;
     let max_curv_limit = 1.0 / r + 1e-5;
     let chord_gap = dist_2d([exit_pose.x_m, exit_pose.y_m], [entry_pose.x_m, entry_pose.y_m]);
 
-    // Lazily generate one kinematic family at a time into a stack buffer (zero heap allocs)
-    // and stop immediately once a valid forward turn is found.
     let family_order: [u8; 3] = if force_fishtail {
         [2, 0, 255]
     } else if chord_gap >= 2.0 * r - 1e-3 {
@@ -978,23 +1329,22 @@ pub(crate) fn plan_headland_turn_checked(
         if group.is_empty() {
             continue;
         }
-        // Sort candidates shortest-first so the optimal maneuver is evaluated first and
-        // wrap-around candidates can be pruned immediately without sampling.
         group.sort_by(|a, b| {
             let la = a.1[0].length_m + a.1[1].length_m + a.1[2].length_m;
             let lb = b.1[0].length_m + b.1[1].length_m + b.1[2].length_m;
             la.total_cmp(&lb)
         });
+        let need_goal_check = fam != 2;
         for clearance in [req_clearance, 0.0_f64] {
-            for &(kind, ref segs) in group.iter() {
+            for &(kind, segs) in group.iter() {
                 let cand_len = segs[0].length_m + segs[1].length_m + segs[2].length_m;
-                if let Some(ref cur_best) = best_forward {
+                if let Some((ref cur_best, _, _)) = best_forward {
                     if !force_fishtail && cand_len > (cur_best.distance_m as f64) * 1.25 + 0.5 {
                         break;
                     }
                 }
                 if force_fishtail {
-                    if let Some(ref cur_best) = best_reverse {
+                    if let Some((ref cur_best, _, _)) = best_reverse {
                         if cand_len > (cur_best.distance_m as f64) * 1.25 + 0.5 {
                             break;
                         }
@@ -1010,16 +1360,20 @@ pub(crate) fn plan_headland_turn_checked(
                 if total_ang > 1.9 * TAU {
                     continue;
                 }
-                match evaluate_turn_candidate(
+                match evaluate_turn_candidate_into(
                     kind,
                     exit_pose,
+                    entry_pose,
                     exit_z_m,
                     entry_z_m,
                     segs,
+                    need_goal_check,
                     checker,
                     clearance,
                     robot,
                     cfg,
+                    scratch_wps,
+                    scratch_rev,
                 ) {
                     Ok(turn) => {
                         if (turn.max_curvature_inv_m as f64) > max_curv_limit {
@@ -1032,7 +1386,7 @@ pub(crate) fn plan_headland_turn_checked(
                         };
                         let better = match slot {
                             None => true,
-                            Some(cur) => {
+                            Some((cur, _, _)) => {
                                 let score_new =
                                     turn.energy_wh as f64 + 0.002 * (turn.distance_m as f64);
                                 let score_cur =
@@ -1041,7 +1395,10 @@ pub(crate) fn plan_headland_turn_checked(
                             }
                         };
                         if better {
-                            *slot = Some(turn);
+                            let wp_s = arena.len() as u32;
+                            arena.extend_from_slice(scratch_wps);
+                            let wp_e = arena.len() as u32;
+                            *slot = Some((turn, wp_s, wp_e));
                         }
                     }
                     Err(h) => {
@@ -1066,10 +1423,8 @@ pub(crate) fn plan_headland_turn_checked(
 
     match (best_forward, best_reverse) {
         (Some(fwd), Some(rev)) => {
-            // Prefer forward-only turns whenever they are reasonably close in energy;
-            // reverse fishtail is only chosen when forward-only is unavailable or vastly costlier.
-            let rev_eff = (rev.energy_wh as f64) * (cfg.reverse_penalty_factor as f64).max(1.0);
-            if (fwd.energy_wh as f64) <= rev_eff * 1.15 {
+            let rev_eff = (rev.0.energy_wh as f64) * (cfg.reverse_penalty_factor as f64).max(1.0);
+            if (fwd.0.energy_wh as f64) <= rev_eff * 1.15 {
                 Ok(fwd)
             } else {
                 Ok(rev)
@@ -1098,7 +1453,7 @@ pub(crate) fn plan_headland_turn_checked(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn plan_skid_steer_turn(
+fn plan_skid_steer_turn_eval(
     exit_pose: Pose2D,
     exit_z_m: f64,
     entry_pose: Pose2D,
@@ -1107,7 +1462,8 @@ fn plan_skid_steer_turn(
     effective_clearance: f64,
     robot: &RobotProfile,
     cfg: &PlannerConfig,
-) -> Result<HeadlandTurn, PlanError> {
+    waypoints: &mut Vec<[f64; 3]>,
+) -> Result<TurnEval, PlanError> {
     let dist = dist_2d([exit_pose.x_m, exit_pose.y_m], [entry_pose.x_m, entry_pose.y_m]);
     let step_m = (cfg.arc_sample_step_m as f64).clamp(0.1, 2.0);
     let n = if dist > 1e-6 {
@@ -1116,25 +1472,19 @@ fn plan_skid_steer_turn(
         1
     };
 
-    let mut waypoints = Vec::with_capacity(n + 1);
+    waypoints.clear();
+    if waypoints.capacity() < n + 1 {
+        waypoints.reserve(n + 1 - waypoints.len());
+    }
     for k in 0..=n {
         let t = (k as f64) / (n as f64);
         let x = exit_pose.x_m + t * (entry_pose.x_m - exit_pose.x_m);
         let y = exit_pose.y_m + t * (entry_pose.y_m - exit_pose.y_m);
-        let z = if k == 0 {
-            exit_z_m
-        } else if k == n {
-            entry_z_m
-        } else if let Some(grid) = cfg.dem.as_ref() {
-            grid.sample_elevation(x, y)
-        } else {
-            exit_z_m + t * (entry_z_m - exit_z_m)
-        };
-        waypoints.push([x, y, z]);
+        waypoints.push([x, y, t * dist]);
     }
 
-    if !checker.polyline_inside(&waypoints, effective_clearance)
-        && !checker.polyline_inside(&waypoints, 0.0)
+    if !checker.polyline_inside(waypoints, effective_clearance)
+        && !checker.polyline_inside(waypoints, 0.0)
     {
         return Err(PlanError::InfeasibleHeadlandTurn {
             from_row_id: 0,
@@ -1143,41 +1493,13 @@ fn plan_skid_steer_turn(
         });
     }
 
-    let mut total_dist = 0.0;
-    let mut total_dur = 0.0;
-    let mut total_wh = 0.0;
-    let mut max_long = 0.0_f64;
-    let mut max_cross = 0.0_f64;
-
-    for (idx, win) in waypoints.windows(2).enumerate() {
-        let p0 = win[0];
-        let p1 = win[1];
-        let cross_pct = if let Some(grid) = cfg.dem.as_ref() {
-            let dx = p1[0] - p0[0];
-            let dy = p1[1] - p0[1];
-            let horiz = sqrt(dx * dx + dy * dy);
-            if horiz > 1e-9 {
-                let (dz_dx, dz_dy) =
-                    grid.sample_gradient(0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1]));
-                (100.0 * (dz_dx * (-dy / horiz) + dz_dy * (dx / horiz))) as f32
-            } else {
-                0.0
-            }
-        } else {
-            0.0
-        };
-        let se = evaluate_segment_energy(p0, p1, robot.headland_speed_m_s, cross_pct, robot)
+    let (total_dist, mut total_dur, mut total_wh, max_long, max_cross) =
+        eval_forward_turn_fused(waypoints, exit_z_m, entry_z_m, dist, robot, cfg.dem.as_ref())
             .map_err(|hazard| PlanError::HazardDetected {
                 row_id: None,
-                segment_index: idx,
+                segment_index: 0,
                 hazard,
             })?;
-        total_dist += se.distance_m;
-        total_dur += se.duration_s;
-        total_wh += se.energy_wh;
-        max_long = max_long.max(fabs(se.long_slope_pct));
-        max_cross = max_cross.max(fabs(se.cross_slope_pct));
-    }
 
     let total_angle = if dist > 1e-6 {
         let seg_h = heading_2d([exit_pose.x_m, exit_pose.y_m], [entry_pose.x_m, entry_pose.y_m]);
@@ -1192,9 +1514,8 @@ fn plan_skid_steer_turn(
     total_dur += spin_dur;
     total_wh += (robot.aux_power_w as f64) * spin_dur / 3600.0;
 
-    Ok(HeadlandTurn {
+    Ok(TurnEval {
         kind: TurnKind::SkidSteer,
-        waypoints,
         distance_m: total_dist as f32,
         reverse_distance_m: 0.0,
         duration_s: total_dur as f32,
@@ -1255,21 +1576,59 @@ fn build_transit_corners(
     }
 }
 
-/// Evaluates scalar transit cost along straight corner segments without heap allocations.
-fn eval_corner_path_scalar(
-    corners: &[[f64; 2]],
-    z_start: f64,
-    z_end: f64,
-    step_m: f64,
-    robot: &RobotProfile,
-    cfg: &PlannerConfig,
-) -> Result<(f64, f64, f64, f64, f64), SegmentHazard> {
-    let mut total_horiz = 0.0;
-    for win in corners.windows(2) {
-        total_horiz += dist_2d(win[0], win[1]);
+#[derive(Clone, Copy, Debug)]
+struct BiLegEval {
+    dist: f64,
+    dur: f64,
+    wh_fwd: f64,
+    wh_rev: f64,
+    max_long: f64,
+    max_cross: f64,
+}
+
+impl BiLegEval {
+    #[inline]
+    fn zero() -> Self {
+        Self {
+            dist: 0.0,
+            dur: 0.0,
+            wh_fwd: 0.0,
+            wh_rev: 0.0,
+            max_long: 0.0,
+            max_cross: 0.0,
+        }
     }
 
-    let dem = cfg.dem.as_ref();
+    #[inline]
+    fn combine(self, next: Self) -> Self {
+        Self {
+            dist: self.dist + next.dist,
+            dur: self.dur + next.dur,
+            wh_fwd: self.wh_fwd + next.wh_fwd,
+            wh_rev: self.wh_rev + next.wh_rev,
+            max_long: self.max_long.max(next.max_long),
+            max_cross: self.max_cross.max(next.max_cross),
+        }
+    }
+}
+
+/// Evaluates BOTH `a -> b` (`wh_fwd`) and `b -> a` (`wh_rev`) along one straight headland leg
+/// in a single 4-wide SoA DEM + terramechanics pass.
+#[allow(clippy::too_many_arguments)]
+fn eval_single_leg_both_dirs(
+    a: [f64; 2],
+    z_a: f64,
+    b: [f64; 2],
+    z_b: f64,
+    step_m: f64,
+    robot: &RobotProfile,
+    dem: Option<&DemGrid>,
+) -> Result<BiLegEval, SegmentHazard> {
+    let d = dist_2d(a, b);
+    if d <= 1e-9 {
+        return Ok(BiLegEval::zero());
+    }
+
     let mass = robot.mass_kg as f64;
     let c_rr = robot.rolling_coeff as f64;
     let v = (robot.headland_speed_m_s as f64).max(1e-6);
@@ -1279,178 +1638,193 @@ fn eval_corner_path_scalar(
     let aux = robot.aux_power_w as f64;
     let max_long_lim = (robot.max_long_slope_pct as f64) + 1e-6;
     let max_cross_lim = (robot.max_cross_slope_pct as f64) + 1e-6;
-    let mg = mass * crate::types::GRAVITY_M_S2;
+    let mg_v = mass * crate::types::GRAVITY_M_S2 * v;
+    let inv_3600 = 1.0 / 3600.0;
+
+    let n = if dem.is_some() {
+        (ceil(d / step_m) as usize).max(1)
+    } else {
+        1
+    };
+    let ux = (b[0] - a[0]) / d;
+    let uy = (b[1] - a[1]) / d;
+    let ds_horiz = d / (n as f64);
+    let inv_ds_horiz = 1.0 / ds_horiz;
+    let ds_h2 = ds_horiz * ds_horiz;
+    let dx_step = (b[0] - a[0]) / (n as f64);
+    let dy_step = (b[1] - a[1]) / (n as f64);
 
     let mut total_dist = 0.0;
     let mut total_dur = 0.0;
-    let mut total_wh = 0.0;
+    let mut total_fwd_wh = 0.0;
+    let mut total_rev_wh = 0.0;
     let mut max_long = 0.0_f64;
     let mut max_cross = 0.0_f64;
 
-    let mut prev_pt = [corners[0][0], corners[0][1], z_start];
+    let mut prev_z = z_a;
     let mut prev_grad = if let Some(grid) = dem {
-        let (_, gx, gy) = grid.sample_elev_and_grad(prev_pt[0], prev_pt[1]);
+        let (_, gx, gy) = grid.sample_elev_and_grad(a[0], a[1]);
         (gx, gy)
     } else {
         (0.0, 0.0)
     };
-    let mut s_acc = 0.0;
-    let last_leg_idx = corners.len().saturating_sub(2);
 
-    for (leg_idx, win) in corners.windows(2).enumerate() {
-        let a = win[0];
-        let b = win[1];
-        let d = dist_2d(a, b);
-        if d <= 1e-9 {
-            continue;
-        }
-        let n = if dem.is_some() {
-            (ceil(d / step_m) as usize).max(1)
-        } else {
-            1
-        };
-        let ux = (b[0] - a[0]) / d;
-        let uy = (b[1] - a[1]) / d;
-        let ds_horiz = d / (n as f64);
-        let inv_ds_horiz = 1.0 / ds_horiz;
-        let ds_h2 = ds_horiz * ds_horiz;
-        let dx_step = (b[0] - a[0]) / (n as f64);
-        let dy_step = (b[1] - a[1]) / (n as f64);
-        let inv_3600 = 1.0 / 3600.0;
-
-        let mut k = 1usize;
-        if let Some(grid) = dem {
-            // 4-wide SoA batch DEM + terramechanics loop for LLVM auto-vectorization.
-            while k + 3 <= n {
-                let mut xs = [0.0_f64; 4];
-                let mut ys = [0.0_f64; 4];
-                for lane in 0..4 {
-                    let kf = (k + lane) as f64;
-                    xs[lane] = a[0] + kf * dx_step;
-                    ys[lane] = a[1] + kf * dy_step;
-                }
-                let (mut zs, gxs, gys) = grid.sample_elev_and_grad_x4(xs, ys);
-                if leg_idx == last_leg_idx && k + 3 == n {
-                    zs[3] = z_end;
-                }
-                let z_prevs = [prev_pt[2], zs[0], zs[1], zs[2]];
-                let gx_prevs = [prev_grad.0, gxs[0], gxs[1], gxs[2]];
-                let gy_prevs = [prev_grad.1, gys[0], gys[1], gys[2]];
-                let mut dzs = [0.0_f64; 4];
-                let mut ds2 = [0.0_f64; 4];
-                for lane in 0..4 {
-                    let dz = zs[lane] - z_prevs[lane];
-                    dzs[lane] = dz;
-                    ds2[lane] = ds_h2 + dz * dz;
-                }
-                let dss = sqrt_x4(ds2);
-                for lane in 0..4 {
-                    let dz = dzs[lane];
-                    let long_pct = 100.0 * dz * inv_ds_horiz;
-                    let gx = 0.5 * (gx_prevs[lane] + gxs[lane]);
-                    let gy = 0.5 * (gy_prevs[lane] + gys[lane]);
-                    let cross_pct = 100.0 * (gx * (-uy) + gy * ux);
-                    let abs_long = fabs(long_pct);
-                    let abs_cross = fabs(cross_pct);
-                    if abs_long > max_long_lim || abs_cross > max_cross_lim {
-                        return Err(SegmentHazard::SlopeExceeded {
-                            long_slope_pct: long_pct as f32,
-                            max_long_slope_pct: robot.max_long_slope_pct,
-                            cross_slope_pct: cross_pct as f32,
-                            max_cross_slope_pct: robot.max_cross_slope_pct,
-                        });
-                    }
-                    let ds = dss[lane];
-                    let inv_ds = 1.0 / ds;
-                    let p_mech = mg * (c_rr * (ds_horiz * inv_ds) + (dz * inv_ds)) * v;
-                    let p_drive = if p_mech >= 0.0 {
-                        p_mech * inv_drive
-                    } else {
-                        p_mech * regen
-                    };
-                    let p_total = (p_drive + aux).max(0.0);
-                    let dur = ds * inv_v;
-                    total_dist += ds;
-                    total_dur += dur;
-                    total_wh += p_total * dur * inv_3600;
-                    if abs_long > max_long {
-                        max_long = abs_long;
-                    }
-                    if abs_cross > max_cross {
-                        max_cross = abs_cross;
-                    }
-                }
-                prev_pt = [xs[3], ys[3], zs[3]];
-                prev_grad = (gxs[3], gys[3]);
-                k += 4;
+    let mut k = 1usize;
+    if let Some(grid) = dem {
+        while k + 3 <= n {
+            let mut xs = [0.0_f64; 4];
+            let mut ys = [0.0_f64; 4];
+            for lane in 0..4 {
+                let kf = (k + lane) as f64;
+                xs[lane] = a[0] + kf * dx_step;
+                ys[lane] = a[1] + kf * dy_step;
             }
-        }
-
-        while k <= n {
-            let x = a[0] + (k as f64) * dx_step;
-            let y = a[1] + (k as f64) * dy_step;
-            let is_final = leg_idx == last_leg_idx && k == n;
-            let (z, cur_grad) = if let Some(grid) = dem {
-                let (gz, gx, gy) = grid.sample_elev_and_grad(x, y);
-                (if is_final { z_end } else { gz }, (gx, gy))
-            } else {
-                let lz = if is_final {
-                    z_end
-                } else if total_horiz > 1e-9 {
-                    z_start + ((s_acc + (k as f64) * ds_horiz) / total_horiz) * (z_end - z_start)
+            let (mut zs, gxs, gys) = grid.sample_elev_and_grad_x4(xs, ys);
+            if k + 3 == n {
+                zs[3] = z_b;
+            }
+            let z_prevs = [prev_z, zs[0], zs[1], zs[2]];
+            let gx_prevs = [prev_grad.0, gxs[0], gxs[1], gxs[2]];
+            let gy_prevs = [prev_grad.1, gys[0], gys[1], gys[2]];
+            let mut dzs = [0.0_f64; 4];
+            let mut ds2 = [0.0_f64; 4];
+            for lane in 0..4 {
+                let dz = zs[lane] - z_prevs[lane];
+                dzs[lane] = dz;
+                ds2[lane] = ds_h2 + dz * dz;
+            }
+            let dss = sqrt_x4(ds2);
+            for lane in 0..4 {
+                let dz = dzs[lane];
+                let long_pct = 100.0 * dz * inv_ds_horiz;
+                let gx = 0.5 * (gx_prevs[lane] + gxs[lane]);
+                let gy = 0.5 * (gy_prevs[lane] + gys[lane]);
+                let cross_pct = 100.0 * (gx * (-uy) + gy * ux);
+                let abs_long = fabs(long_pct);
+                let abs_cross = fabs(cross_pct);
+                if abs_long > max_long_lim || abs_cross > max_cross_lim {
+                    return Err(SegmentHazard::SlopeExceeded {
+                        long_slope_pct: long_pct as f32,
+                        max_long_slope_pct: robot.max_long_slope_pct,
+                        cross_slope_pct: cross_pct as f32,
+                        max_cross_slope_pct: robot.max_cross_slope_pct,
+                    });
+                }
+                let ds = dss[lane];
+                let inv_ds = 1.0 / ds;
+                let roll_t = c_rr * (ds_horiz * inv_ds);
+                let grade_t = dz * inv_ds;
+                let p_fwd = mg_v * (roll_t + grade_t);
+                let p_rev = mg_v * (roll_t - grade_t);
+                let pd_fwd = if p_fwd >= 0.0 {
+                    p_fwd * inv_drive
                 } else {
-                    z_start
+                    p_fwd * regen
                 };
-                (lz, (0.0, 0.0))
-            };
-
-            let dz = z - prev_pt[2];
-            let long_pct = 100.0 * dz * inv_ds_horiz;
-            let cross_pct = if dem.is_some() {
-                let gx = 0.5 * (prev_grad.0 + cur_grad.0);
-                let gy = 0.5 * (prev_grad.1 + cur_grad.1);
-                100.0 * (gx * (-uy) + gy * ux)
-            } else {
-                0.0
-            };
-
-            let abs_long = fabs(long_pct);
-            let abs_cross = fabs(cross_pct);
-            if abs_long > max_long_lim || abs_cross > max_cross_lim {
-                return Err(SegmentHazard::SlopeExceeded {
-                    long_slope_pct: long_pct as f32,
-                    max_long_slope_pct: robot.max_long_slope_pct,
-                    cross_slope_pct: cross_pct as f32,
-                    max_cross_slope_pct: robot.max_cross_slope_pct,
-                });
+                let pd_rev = if p_rev >= 0.0 {
+                    p_rev * inv_drive
+                } else {
+                    p_rev * regen
+                };
+                let dur = ds * inv_v;
+                let dur_h = dur * inv_3600;
+                total_dist += ds;
+                total_dur += dur;
+                total_fwd_wh += (pd_fwd + aux).max(0.0) * dur_h;
+                total_rev_wh += (pd_rev + aux).max(0.0) * dur_h;
+                if abs_long > max_long {
+                    max_long = abs_long;
+                }
+                if abs_cross > max_cross {
+                    max_cross = abs_cross;
+                }
             }
-
-            let ds = sqrt(ds_h2 + dz * dz);
-            let p_mech = mg * (c_rr * (ds_horiz / ds) + (dz / ds)) * v;
-            let p_drive = if p_mech >= 0.0 {
-                p_mech * inv_drive
-            } else {
-                p_mech * regen
-            };
-            let p_total = (p_drive + aux).max(0.0);
-            let dur = ds * inv_v;
-
-            total_dist += ds;
-            total_dur += dur;
-            total_wh += p_total * dur * inv_3600;
-            if abs_long > max_long {
-                max_long = abs_long;
-            }
-            if abs_cross > max_cross {
-                max_cross = abs_cross;
-            }
-            prev_pt = [x, y, z];
-            prev_grad = cur_grad;
-            k += 1;
+            prev_z = zs[3];
+            prev_grad = (gxs[3], gys[3]);
+            k += 4;
         }
-        s_acc += d;
     }
 
+    while k <= n {
+        let x = a[0] + (k as f64) * dx_step;
+        let y = a[1] + (k as f64) * dy_step;
+        let is_final = k == n;
+        let (z, cur_grad) = if let Some(grid) = dem {
+            let (gz, gx, gy) = grid.sample_elev_and_grad(x, y);
+            (if is_final { z_b } else { gz }, (gx, gy))
+        } else {
+            let lz = if is_final {
+                z_b
+            } else {
+                z_a + ((k as f64) / (n as f64)) * (z_b - z_a)
+            };
+            (lz, (0.0, 0.0))
+        };
+
+        let dz = z - prev_z;
+        let long_pct = 100.0 * dz * inv_ds_horiz;
+        let cross_pct = if dem.is_some() {
+            let gx = 0.5 * (prev_grad.0 + cur_grad.0);
+            let gy = 0.5 * (prev_grad.1 + cur_grad.1);
+            100.0 * (gx * (-uy) + gy * ux)
+        } else {
+            0.0
+        };
+        let abs_long = fabs(long_pct);
+        let abs_cross = fabs(cross_pct);
+        if abs_long > max_long_lim || abs_cross > max_cross_lim {
+            return Err(SegmentHazard::SlopeExceeded {
+                long_slope_pct: long_pct as f32,
+                max_long_slope_pct: robot.max_long_slope_pct,
+                cross_slope_pct: cross_pct as f32,
+                max_cross_slope_pct: robot.max_cross_slope_pct,
+            });
+        }
+        let ds = sqrt(ds_h2 + dz * dz);
+        let inv_ds = 1.0 / ds;
+        let roll_t = c_rr * (ds_horiz * inv_ds);
+        let grade_t = dz * inv_ds;
+        let p_fwd = mg_v * (roll_t + grade_t);
+        let p_rev = mg_v * (roll_t - grade_t);
+        let pd_fwd = if p_fwd >= 0.0 {
+            p_fwd * inv_drive
+        } else {
+            p_fwd * regen
+        };
+        let pd_rev = if p_rev >= 0.0 {
+            p_rev * inv_drive
+        } else {
+            p_rev * regen
+        };
+        let dur = ds * inv_v;
+        let dur_h = dur * inv_3600;
+        total_dist += ds;
+        total_dur += dur;
+        total_fwd_wh += (pd_fwd + aux).max(0.0) * dur_h;
+        total_rev_wh += (pd_rev + aux).max(0.0) * dur_h;
+        if abs_long > max_long {
+            max_long = abs_long;
+        }
+        if abs_cross > max_cross {
+            max_cross = abs_cross;
+        }
+        prev_z = z;
+        prev_grad = cur_grad;
+        k += 1;
+    }
+
+    Ok(BiLegEval {
+        dist: total_dist,
+        dur: total_dur,
+        wh_fwd: total_fwd_wh,
+        wh_rev: total_rev_wh,
+        max_long,
+        max_cross,
+    })
+}
+
+#[inline]
+fn corners_bend_angle(corners: &[[f64; 2]]) -> f64 {
     let mut bend_ang = 0.0;
     for w in corners.windows(3) {
         if dist_2d(w[0], w[1]) > 1e-6 && dist_2d(w[1], w[2]) > 1e-6 {
@@ -1459,101 +1833,289 @@ fn eval_corner_path_scalar(
             bend_ang += fabs(angle_diff(h2, h1));
         }
     }
-    total_wh += headland_scrub_energy_wh(bend_ang, max_long.max(max_cross), cfg);
-    Ok((total_dist, total_dur, total_wh, max_long, max_cross))
+    bend_ang
 }
 
-/// Evaluates headland transit scalar cost without allocating sampled waypoints.
-pub(crate) fn eval_headland_transit_cost(
-    p_from: [f64; 3],
-    p_to: [f64; 3],
-    field_bbox: [f64; 4],
-    checker: HeadlandChecker<'_>,
+/// Evaluates BOTH directions of a multi-corner headland path in a single pass.
+fn eval_corner_path_both_dirs(
+    corners: &[[f64; 2]],
+    z_start: f64,
+    z_end: f64,
+    step_m: f64,
     robot: &RobotProfile,
     cfg: &PlannerConfig,
-) -> Result<TransitCost, PlanError> {
-    let [min_x, max_x, min_y, max_y] = field_bbox;
-    let margin = (robot.min_turn_radius_m as f64).max(1.5);
-    let mid_y = 0.5 * (min_y + max_y);
-    let crosses_field = (p_from[1] < mid_y && p_to[1] > mid_y)
-        || (p_from[1] > mid_y && p_to[1] < mid_y);
-
-    // Order candidate corridors shortest-first to skip obviously longer opposite-side corridors.
-    let (cand_kinds, cand_count): ([u8; 3], usize) = if !crosses_field {
-        ([0, 0, 0], 1)
-    } else {
-        let west_x = min_x - margin;
-        let east_x = max_x + margin;
-        let west_lat = fabs(p_from[0] - west_x) + fabs(p_to[0] - west_x);
-        let east_lat = fabs(p_from[0] - east_x) + fabs(p_to[0] - east_x);
-        if west_lat <= east_lat {
-            ([1, 2, 0], 3)
-        } else {
-            ([2, 1, 0], 3)
-        }
-    };
-
-    let step_m = (cfg.arc_sample_step_m as f64 * 16.0).clamp(4.0, 12.0);
-    let mut best: Option<TransitCost> = None;
-    let mut saw_hazard: Option<SegmentHazard> = None;
-
-    for (idx, &kind) in cand_kinds[..cand_count].iter().enumerate() {
-        if crosses_field && kind == 0 && best.is_some() {
-            break;
-        }
-        // If the first (shorter) perimeter corridor already succeeded and is much shorter than
-        // the opposite side (> 40 m shorter), skip evaluating the far side.
-        if crosses_field && idx == 1 && best.is_some() {
-            let west_x = min_x - margin;
-            let east_x = max_x + margin;
-            let west_lat = fabs(p_from[0] - west_x) + fabs(p_to[0] - west_x);
-            let east_lat = fabs(p_from[0] - east_x) + fabs(p_to[0] - east_x);
-            if fabs(west_lat - east_lat) > 40.0 {
-                break;
-            }
-        }
-        let (buf, len) = build_transit_corners(p_from, p_to, field_bbox, margin, kind);
-        let corners = &buf[..len];
-        if !checker.corners_inside(corners, 0.0) {
+) -> Result<(BiLegEval, f64), SegmentHazard> {
+    let dem = cfg.dem.as_ref();
+    let mut total_horiz = 0.0;
+    for win in corners.windows(2) {
+        total_horiz += dist_2d(win[0], win[1]);
+    }
+    let mut acc = BiLegEval::zero();
+    let mut s_acc = 0.0;
+    let last_leg_idx = corners.len().saturating_sub(2);
+    let mut cur_z = z_start;
+    for (leg_idx, win) in corners.windows(2).enumerate() {
+        let d = dist_2d(win[0], win[1]);
+        if d <= 1e-9 {
             continue;
         }
-        match eval_corner_path_scalar(corners, p_from[2], p_to[2], step_m, robot, cfg) {
-            Ok((dist, dur, wh, max_long, max_cross)) => {
-                let replace = match best {
-                    None => true,
-                    Some(cur) => wh < cur.wh,
-                };
-                if replace {
-                    best = Some(TransitCost {
-                        dist,
-                        dur,
-                        wh,
-                        max_long,
-                        max_cross,
-                        corridor_kind: kind,
-                    });
-                }
-            }
-            Err(h) => {
-                saw_hazard = Some(h);
-            }
+        let next_z = if leg_idx == last_leg_idx {
+            z_end
+        } else if let Some(grid) = dem {
+            grid.sample_elevation(win[1][0], win[1][1])
+        } else if total_horiz > 1e-9 {
+            z_start + ((s_acc + d) / total_horiz) * (z_end - z_start)
+        } else {
+            z_start
+        };
+        let leg = eval_single_leg_both_dirs(win[0], cur_z, win[1], next_z, step_m, robot, dem)?;
+        acc = acc.combine(leg);
+        cur_z = next_z;
+        s_acc += d;
+    }
+    let bend_ang = corners_bend_angle(corners);
+    let scrub = headland_scrub_energy_wh(bend_ang, acc.max_long.max(acc.max_cross), cfg);
+    Ok((acc, scrub))
+}
+
+/// Mission-scoped cache for shared `dock <-> headland_corner` perimeter transit legs.
+///
+/// Precomputes the shared West/East dock-to-corridor legs once and memoizes the vertical
+/// perimeter legs `(side_x, dock_y) <-> (side_x, y_end)` so per-row dock transit evaluation
+/// only integrates the final horizontal leg `(side_x, y_end) <-> (row_x, y_end)` in both
+/// directions in a single pass.
+pub(crate) struct DockTransitCache {
+    dock_xyz_m: [f64; 3],
+    field_bbox: [f64; 4],
+    margin: f64,
+    step_m: f64,
+    west_x: f64,
+    east_x: f64,
+    has_dem: bool,
+    /// Lazily computed Leg 0: `dock -> (west_x, dock_y)` and `dock -> (east_x, dock_y)` plus corner `z`.
+    west_leg0: Option<(f64, Result<BiLegEval, SegmentHazard>)>,
+    east_leg0: Option<(f64, Result<BiLegEval, SegmentHazard>)>,
+    /// Memoized 2-leg prefix `(corridor_kind, y_bits, z_corner2, Result<BiLegEval, SegmentHazard>)`.
+    prefix_cache: Vec<(u8, u64, f64, Result<BiLegEval, SegmentHazard>)>,
+}
+
+impl DockTransitCache {
+    pub(crate) fn new(
+        dock_xyz_m: [f64; 3],
+        field_bbox: [f64; 4],
+        robot: &RobotProfile,
+        cfg: &PlannerConfig,
+    ) -> Self {
+        let margin = (robot.min_turn_radius_m as f64).max(1.5);
+        let step_m = (cfg.arc_sample_step_m as f64 * 16.0).clamp(4.0, 12.0);
+        let west_x = field_bbox[0] - margin;
+        let east_x = field_bbox[1] + margin;
+        Self {
+            dock_xyz_m,
+            field_bbox,
+            margin,
+            step_m,
+            west_x,
+            east_x,
+            has_dem: cfg.dem.is_some(),
+            west_leg0: None,
+            east_leg0: None,
+            prefix_cache: Vec::with_capacity(8),
         }
     }
 
-    match best {
-        Some(res) => Ok(res),
-        None => {
-            if let Some(hazard) = saw_hazard {
-                Err(PlanError::HazardDetected {
-                    row_id: None,
-                    segment_index: 0,
-                    hazard,
-                })
+    fn get_or_eval_prefix(
+        &mut self,
+        corridor_kind: u8,
+        y_to: f64,
+        robot: &RobotProfile,
+        dem: &DemGrid,
+    ) -> (f64, Result<BiLegEval, SegmentHazard>) {
+        let y_bits = y_to.to_bits();
+        for &(ck, yb, z2, res) in &self.prefix_cache {
+            if ck == corridor_kind && yb == y_bits {
+                return (z2, res);
+            }
+        }
+        let side_x = if corridor_kind == 1 {
+            self.west_x
+        } else {
+            self.east_x
+        };
+        let slot = if corridor_kind == 1 {
+            &mut self.west_leg0
+        } else {
+            &mut self.east_leg0
+        };
+        let (z1, leg0_res) = *slot.get_or_insert_with(|| {
+            let z_side = dem.sample_elevation(side_x, self.dock_xyz_m[1]);
+            let l0 = eval_single_leg_both_dirs(
+                [self.dock_xyz_m[0], self.dock_xyz_m[1]],
+                self.dock_xyz_m[2],
+                [side_x, self.dock_xyz_m[1]],
+                z_side,
+                self.step_m,
+                robot,
+                Some(dem),
+            );
+            (z_side, l0)
+        });
+        let z2 = dem.sample_elevation(side_x, y_to);
+        let res = match leg0_res {
+            Err(h) => Err(h),
+            Ok(l0) => eval_single_leg_both_dirs(
+                [side_x, self.dock_xyz_m[1]],
+                z1,
+                [side_x, y_to],
+                z2,
+                self.step_m,
+                robot,
+                Some(dem),
+            )
+            .map(|l1| l0.combine(l1)),
+        };
+        self.prefix_cache.push((corridor_kind, y_bits, z2, res));
+        (z2, res)
+    }
+
+    /// Evaluates BOTH `(dock -> row_pt, row_pt -> dock)` transits in a single fused pass,
+    /// reusing precomputed shared perimeter corridor legs.
+    pub(crate) fn eval_dock_transit_pair(
+        &mut self,
+        row_pt: [f64; 3],
+        checker: HeadlandChecker<'_>,
+        robot: &RobotProfile,
+        cfg: &PlannerConfig,
+    ) -> Result<(TransitCost, TransitCost), PlanError> {
+        let [_, _, min_y, max_y] = self.field_bbox;
+        let mid_y = 0.5 * (min_y + max_y);
+        let crosses_field = (self.dock_xyz_m[1] < mid_y && row_pt[1] > mid_y)
+            || (self.dock_xyz_m[1] > mid_y && row_pt[1] < mid_y);
+
+        let (cand_kinds, cand_count): ([u8; 3], usize) = if !crosses_field {
+            ([0, 0, 0], 1)
+        } else {
+            let west_lat = fabs(self.dock_xyz_m[0] - self.west_x) + fabs(row_pt[0] - self.west_x);
+            let east_lat = fabs(self.dock_xyz_m[0] - self.east_x) + fabs(row_pt[0] - self.east_x);
+            if west_lat <= east_lat {
+                ([1, 2, 0], 3)
             } else {
-                Err(PlanError::DockTransitInfeasible {
-                    row_id: 0,
-                    reason: String::from("no headland transit stays inside headland boundary"),
-                })
+                ([2, 1, 0], 3)
+            }
+        };
+
+        let mut best_to: Option<TransitCost> = None;
+        let mut best_from: Option<TransitCost> = None;
+        let mut saw_hazard: Option<SegmentHazard> = None;
+
+        for (idx, &kind) in cand_kinds[..cand_count].iter().enumerate() {
+            if crosses_field && kind == 0 && best_to.is_some() && best_from.is_some() {
+                break;
+            }
+            if crosses_field && idx == 1 && best_to.is_some() && best_from.is_some() {
+                let west_lat =
+                    fabs(self.dock_xyz_m[0] - self.west_x) + fabs(row_pt[0] - self.west_x);
+                let east_lat =
+                    fabs(self.dock_xyz_m[0] - self.east_x) + fabs(row_pt[0] - self.east_x);
+                if fabs(west_lat - east_lat) > 40.0 {
+                    break;
+                }
+            }
+            let (buf, len) = build_transit_corners(
+                self.dock_xyz_m,
+                row_pt,
+                self.field_bbox,
+                self.margin,
+                kind,
+            );
+            let corners = &buf[..len];
+            if !checker.corners_inside(corners, 0.0) {
+                continue;
+            }
+
+            let eval_res = if self.has_dem && (kind == 1 || kind == 2) {
+                let grid = cfg.dem.as_ref().unwrap();
+                let side_x = if kind == 1 { self.west_x } else { self.east_x };
+                let (z2, pref_res) = self.get_or_eval_prefix(kind, row_pt[1], robot, grid);
+                match pref_res {
+                    Err(h) => Err(h),
+                    Ok(pref) => eval_single_leg_both_dirs(
+                        [side_x, row_pt[1]],
+                        z2,
+                        [row_pt[0], row_pt[1]],
+                        row_pt[2],
+                        self.step_m,
+                        robot,
+                        Some(grid),
+                    )
+                    .map(|leg2| {
+                        let acc = pref.combine(leg2);
+                        let bend_ang = corners_bend_angle(corners);
+                        let scrub = headland_scrub_energy_wh(
+                            bend_ang,
+                            acc.max_long.max(acc.max_cross),
+                            cfg,
+                        );
+                        (acc, scrub)
+                    }),
+                }
+            } else {
+                eval_corner_path_both_dirs(
+                    corners,
+                    self.dock_xyz_m[2],
+                    row_pt[2],
+                    self.step_m,
+                    robot,
+                    cfg,
+                )
+            };
+
+            match eval_res {
+                Ok((acc, scrub)) => {
+                    let to_cost = TransitCost {
+                        dist: acc.dist,
+                        dur: acc.dur,
+                        wh: acc.wh_fwd + scrub,
+                        max_long: acc.max_long,
+                        max_cross: acc.max_cross,
+                        corridor_kind: kind,
+                    };
+                    let from_cost = TransitCost {
+                        dist: acc.dist,
+                        dur: acc.dur,
+                        wh: acc.wh_rev + scrub,
+                        max_long: acc.max_long,
+                        max_cross: acc.max_cross,
+                        corridor_kind: kind,
+                    };
+                    if best_to.as_ref().is_none_or(|cur| to_cost.wh < cur.wh) {
+                        best_to = Some(to_cost);
+                    }
+                    if best_from.as_ref().is_none_or(|cur| from_cost.wh < cur.wh) {
+                        best_from = Some(from_cost);
+                    }
+                }
+                Err(h) => {
+                    saw_hazard = Some(h);
+                }
+            }
+        }
+
+        match (best_to, best_from) {
+            (Some(t), Some(f)) => Ok((t, f)),
+            _ => {
+                if let Some(hazard) = saw_hazard {
+                    Err(PlanError::HazardDetected {
+                        row_id: None,
+                        segment_index: 0,
+                        hazard,
+                    })
+                } else {
+                    Err(PlanError::DockTransitInfeasible {
+                        row_id: 0,
+                        reason: String::from("no headland transit stays inside headland boundary"),
+                    })
+                }
             }
         }
     }

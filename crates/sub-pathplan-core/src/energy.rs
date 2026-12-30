@@ -108,23 +108,33 @@ pub(crate) struct PolylineEval {
     pub(crate) max_cross: f64,
 }
 
-/// Evaluates a directed 3D polyline using 4-wide SoA branchless chunks so LLVM auto-vectorizes
-/// distance, DEM gradient projection, and terramechanics power across lanes without `unsafe`.
-pub(crate) fn evaluate_polyline(
+/// Evaluates BOTH Forward (`waypoints[0..n]`) and Reverse (`waypoints[n-1..=0]`) traversals of a
+/// directed 3D polyline in a single 4-wide SoA pass, halving distance, `sqrt`, and DEM gradient work.
+pub(crate) fn evaluate_polyline_both_dirs(
     waypoints: &[[f64; 3]],
     speed_m_s: f32,
     dem: Option<&DemGrid>,
     robot: &RobotProfile,
-) -> Result<PolylineEval, (usize, SegmentHazard)> {
+) -> Result<(PolylineEval, PolylineEval), (usize, SegmentHazard)> {
     let n_edges = waypoints.len().saturating_sub(1);
     if n_edges == 0 {
-        return Ok(PolylineEval {
+        let zero = PolylineEval {
             dist: 0.0,
             dur: 0.0,
             wh: 0.0,
             max_long: 0.0,
             max_cross: 0.0,
-        });
+        };
+        return Ok((
+            zero,
+            PolylineEval {
+                dist: 0.0,
+                dur: 0.0,
+                wh: 0.0,
+                max_long: 0.0,
+                max_cross: 0.0,
+            },
+        ));
     }
 
     let mass = robot.mass_kg as f64;
@@ -135,13 +145,15 @@ pub(crate) fn evaluate_polyline(
     let regen = robot.regen_efficiency as f64;
     let aux = robot.aux_power_w as f64;
     let mg = mass * GRAVITY_M_S2;
+    let mg_v = mg * v;
     let max_long_lim = (robot.max_long_slope_pct as f64) + 1e-6;
     let max_cross_lim = (robot.max_cross_slope_pct as f64) + 1e-6;
     let inv_3600 = 1.0 / 3600.0;
 
     let mut total_dist = 0.0;
     let mut total_dur = 0.0;
-    let mut total_wh = 0.0;
+    let mut total_fwd_wh = 0.0;
+    let mut total_rev_wh = 0.0;
     let mut max_long = 0.0_f64;
     let mut max_cross = 0.0_f64;
 
@@ -183,7 +195,8 @@ pub(crate) fn evaluate_polyline(
         let mut any_hazard = false;
         let mut lane_dist = [0.0_f64; 4];
         let mut lane_dur = [0.0_f64; 4];
-        let mut lane_wh = [0.0_f64; 4];
+        let mut lane_fwd_wh = [0.0_f64; 4];
+        let mut lane_rev_wh = [0.0_f64; 4];
         let mut lane_abs_long = [0.0_f64; 4];
         let mut lane_abs_cross = [0.0_f64; 4];
 
@@ -214,23 +227,31 @@ pub(crate) fn evaluate_polyline(
                 any_hazard = true;
             }
             let inv_s = 1.0 / s;
-            let p_mech = mg * (c_rr * (sh * inv_s) + (dz[lane] * inv_s)) * v;
-            let p_drive = if p_mech >= 0.0 {
-                p_mech * inv_drive
+            let roll_term = c_rr * (sh * inv_s);
+            let grade_term = dz[lane] * inv_s;
+            let p_mech_fwd = mg_v * (roll_term + grade_term);
+            let p_mech_rev = mg_v * (roll_term - grade_term);
+            let p_drive_fwd = if p_mech_fwd >= 0.0 {
+                p_mech_fwd * inv_drive
             } else {
-                p_mech * regen
+                p_mech_fwd * regen
             };
-            let p_total = (p_drive + aux).max(0.0);
+            let p_drive_rev = if p_mech_rev >= 0.0 {
+                p_mech_rev * inv_drive
+            } else {
+                p_mech_rev * regen
+            };
             let dur = s * inv_v;
+            let dur_h = dur * inv_3600;
             lane_dist[lane] = s;
             lane_dur[lane] = dur;
-            lane_wh[lane] = p_total * dur * inv_3600;
+            lane_fwd_wh[lane] = (p_drive_fwd + aux).max(0.0) * dur_h;
+            lane_rev_wh[lane] = (p_drive_rev + aux).max(0.0) * dur_h;
             lane_abs_long[lane] = abs_l;
             lane_abs_cross[lane] = abs_c;
         }
 
         if any_hazard {
-            // Exact scalar replay to report the first offending segment index and hazard details.
             for lane in 0..4 {
                 let p0 = waypoints[idx + lane];
                 let p1 = waypoints[idx + lane + 1];
@@ -252,7 +273,8 @@ pub(crate) fn evaluate_polyline(
 
         total_dist += (lane_dist[0] + lane_dist[1]) + (lane_dist[2] + lane_dist[3]);
         total_dur += (lane_dur[0] + lane_dur[1]) + (lane_dur[2] + lane_dur[3]);
-        total_wh += (lane_wh[0] + lane_wh[1]) + (lane_wh[2] + lane_wh[3]);
+        total_fwd_wh += (lane_fwd_wh[0] + lane_fwd_wh[1]) + (lane_fwd_wh[2] + lane_fwd_wh[3]);
+        total_rev_wh += (lane_rev_wh[0] + lane_rev_wh[1]) + (lane_rev_wh[2] + lane_rev_wh[3]);
         max_long = max_long
             .max(lane_abs_long[0].max(lane_abs_long[1]))
             .max(lane_abs_long[2].max(lane_abs_long[3]));
@@ -281,13 +303,16 @@ pub(crate) fn evaluate_polyline(
             0.0
         };
 
-        let seg = evaluate_segment_energy(p0, p1, speed_m_s, cross_pct, robot)
+        let fwd_seg = evaluate_segment_energy(p0, p1, speed_m_s, cross_pct, robot)
             .map_err(|h| (idx, h))?;
-        total_dist += seg.distance_m;
-        total_dur += seg.duration_s;
-        total_wh += seg.energy_wh;
-        let abs_long = fabs(seg.long_slope_pct);
-        let abs_cross = fabs(seg.cross_slope_pct);
+        let rev_seg = evaluate_segment_energy(p1, p0, speed_m_s, -cross_pct, robot)
+            .map_err(|h| (idx, h))?;
+        total_dist += fwd_seg.distance_m;
+        total_dur += fwd_seg.duration_s;
+        total_fwd_wh += fwd_seg.energy_wh;
+        total_rev_wh += rev_seg.energy_wh;
+        let abs_long = fabs(fwd_seg.long_slope_pct);
+        let abs_cross = fabs(fwd_seg.cross_slope_pct);
         if abs_long > max_long {
             max_long = abs_long;
         }
@@ -297,13 +322,22 @@ pub(crate) fn evaluate_polyline(
         idx += 1;
     }
 
-    Ok(PolylineEval {
-        dist: total_dist,
-        dur: total_dur,
-        wh: total_wh,
-        max_long,
-        max_cross,
-    })
+    Ok((
+        PolylineEval {
+            dist: total_dist,
+            dur: total_dur,
+            wh: total_fwd_wh,
+            max_long,
+            max_cross,
+        },
+        PolylineEval {
+            dist: total_dist,
+            dur: total_dur,
+            wh: total_rev_wh,
+            max_long,
+            max_cross,
+        },
+    ))
 }
 
 /// Computes extra headland turning scrub energy (`Wh`).
