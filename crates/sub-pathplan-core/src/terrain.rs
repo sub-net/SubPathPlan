@@ -47,8 +47,9 @@ impl DemGrid {
         let v = ((north_m - self.origin_north_m) * inv_cell).clamp(0.0, max_r);
 
         // `u` and `v` are non-negative and finite, so integer truncation equals `floor`.
-        let c0 = (u as usize).min(self.cols - 2);
-        let r0 = (v as usize).min(self.rows - 2);
+        // `u as u32` lowers to a cheaper saturating conversion than `u as usize`.
+        let c0 = ((u as u32) as usize).min(self.cols - 2);
+        let r0 = ((v as u32) as usize).min(self.rows - 2);
         let fu = (u - c0 as f64).clamp(0.0, 1.0);
         let fv = (v - r0 as f64).clamp(0.0, 1.0);
         (c0, r0, fu, fv)
@@ -131,16 +132,18 @@ impl DemGrid {
         for lane in 0..4 {
             let u = ((east[lane] - oe) * inv_cell).clamp(0.0, max_c);
             let v = ((north[lane] - on) * inv_cell).clamp(0.0, max_r);
-            let c0 = (u as usize).min(max_c0);
-            let r0 = (v as usize).min(max_r0);
+            let c0 = ((u as u32) as usize).min(max_c0);
+            let r0 = ((v as u32) as usize).min(max_r0);
             fu[lane] = (u - c0 as f64).clamp(0.0, 1.0);
             fv[lane] = (v - r0 as f64).clamp(0.0, 1.0);
             let idx0 = r0 * cols + c0;
             let idx1 = idx0 + cols;
-            z00[lane] = elev[idx0] as f64;
-            z10[lane] = elev[idx0 + 1] as f64;
-            z01[lane] = elev[idx1] as f64;
-            z11[lane] = elev[idx1 + 1] as f64;
+            let lo = &elev[idx0..idx0 + 2];
+            let hi = &elev[idx1..idx1 + 2];
+            z00[lane] = lo[0] as f64;
+            z10[lane] = lo[1] as f64;
+            z01[lane] = hi[0] as f64;
+            z11[lane] = hi[1] as f64;
         }
 
         let mut z = [0.0_f64; 4];

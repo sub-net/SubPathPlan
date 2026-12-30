@@ -554,14 +554,30 @@ fn estimate_turn_cost_fast(
     (e_wh, arc_len)
 }
 
+/// Per-position flattened alternating-chain prefix entry (`[chain0, chain1]`) for sortie end `j`:
+/// `a = rows[0..j) + turns[0..j-1)`, `ahd = turn_hd[0..j-1)`, `ex_* = exit-to-dock of row `j-1`.
+#[derive(Clone, Copy, Default)]
+struct ChainPos {
+    a: [f64; 2],
+    ahd: [f64; 2],
+    ex_e: [f64; 2],
+    ex_hd: [f64; 2],
+}
+
+/// Per-position sortie start entry: `k_e = dock_in_wh - (rows[0..i) + turns[0..i))`.
+#[derive(Clone, Copy, Default)]
+struct ChainStart {
+    k_e: [f64; 2],
+    k_hd: [f64; 2],
+}
+
 /// Reusable scratch buffers for zero-allocation repeated calls to `evaluate_order_prins_fast`.
 struct PrinsFastScratch {
     adj_turns: Vec<[[(f64, f64); 2]; 2]>,
     dp_e: Vec<f64>,
     dp_hd: Vec<f64>,
-    pref_e: [Vec<f64>; 2],
-    pref_turn_e: [Vec<f64>; 2],
-    pref_turn_hd: [Vec<f64>; 2],
+    pos: Vec<ChainPos>,
+    start: Vec<ChainStart>,
 }
 
 impl PrinsFastScratch {
@@ -570,9 +586,8 @@ impl PrinsFastScratch {
             adj_turns: Vec::with_capacity(m),
             dp_e: Vec::with_capacity(m + 1),
             dp_hd: Vec::with_capacity(m + 1),
-            pref_e: [Vec::with_capacity(m + 1), Vec::with_capacity(m + 1)],
-            pref_turn_e: [Vec::with_capacity(m), Vec::with_capacity(m)],
-            pref_turn_hd: [Vec::with_capacity(m), Vec::with_capacity(m)],
+            pos: Vec::with_capacity(m + 1),
+            start: Vec::with_capacity(m),
         }
     }
 }
@@ -623,85 +638,66 @@ fn evaluate_order_prins_fast(
     scratch.dp_hd[0] = 0.0;
 
     if !has_same_dir {
-        for c in 0..2 {
-            scratch.pref_e[c].clear();
-            scratch.pref_e[c].push(0.0);
-            scratch.pref_turn_e[c].clear();
-            scratch.pref_turn_e[c].push(0.0);
-            scratch.pref_turn_hd[c].clear();
-            scratch.pref_turn_hd[c].push(0.0);
-            let mut acc_r = 0.0;
-            let mut acc_te = 0.0;
-            let mut acc_thd = 0.0;
-            for k in 0..m {
+        // Flattened alternating-chain tables (chain 0: F,R,F,...; chain 1: R,F,R,...) so each
+        // `(i, j)` sortie slice is two additions on one contiguous 64-byte entry.
+        scratch.pos.clear();
+        scratch.start.clear();
+        scratch.pos.push(ChainPos::default());
+        let mut pe = [0.0_f64; 2];
+        let mut pte = [0.0_f64; 2];
+        let mut pthd = [0.0_f64; 2];
+        for k in 0..m {
+            let t = &tasks[order[k]];
+            let mut st = ChainStart::default();
+            let mut ps = ChainPos::default();
+            for c in 0..2 {
                 let d_k = (k ^ c) & 1;
-                acc_r += tasks[order[k]].row_wh[d_k];
-                scratch.pref_e[c].push(acc_r);
+                st.k_e[c] = t.dock_to_entry_wh[d_k] - (pe[c] + pte[c]);
+                st.k_hd[c] = t.dock_to_entry_dist[d_k] - pthd[c];
+                pe[c] += t.row_wh[d_k];
+                ps.a[c] = pe[c] + pte[c];
+                ps.ahd[c] = pthd[c];
+                ps.ex_e[c] = t.exit_to_dock_wh[d_k];
+                ps.ex_hd[c] = t.exit_to_dock_dist[d_k];
                 if k + 1 < m {
-                    let d_next = ((k + 1) ^ c) & 1;
-                    let (te, thd) = scratch.adj_turns[k][d_k][d_next];
-                    acc_te += te;
-                    acc_thd += thd;
-                    scratch.pref_turn_e[c].push(acc_te);
-                    scratch.pref_turn_hd[c].push(acc_thd);
+                    let (te, thd) = scratch.adj_turns[k][d_k][d_k ^ 1];
+                    pte[c] += te;
+                    pthd[c] += thd;
                 }
             }
+            scratch.start.push(st);
+            scratch.pos.push(ps);
         }
 
-        let pe0 = &scratch.pref_e[0];
-        let pe1 = &scratch.pref_e[1];
-        let pte0 = &scratch.pref_turn_e[0];
-        let pte1 = &scratch.pref_turn_e[1];
-        let pthd0 = &scratch.pref_turn_hd[0];
-        let pthd1 = &scratch.pref_turn_hd[1];
+        let pos = &scratch.pos;
+        let start = &scratch.start;
         let dp_e = &mut scratch.dp_e;
         let dp_hd = &mut scratch.dp_hd;
-
+        let lim = usable_wh + 1e-6;
         for i in 0..m {
             let base_e = dp_e[i];
             if !base_e.is_finite() {
                 continue;
             }
             let base_hd = dp_hd[i];
-            let t_first = &tasks[order[i]];
-            let d0_c0 = i & 1;
-            let d0_c1 = d0_c0 ^ 1;
-            let dock_in_e0 = t_first.dock_to_entry_wh[d0_c0];
-            let dock_in_e1 = t_first.dock_to_entry_wh[d0_c1];
-            let dock_in_hd0 = t_first.dock_to_entry_dist[d0_c0];
-            let dock_in_hd1 = t_first.dock_to_entry_dist[d0_c1];
-            let p_row_i0 = pe0[i];
-            let p_row_i1 = pe1[i];
-            let p_te_i0 = pte0[i];
-            let p_te_i1 = pte1[i];
-            let p_thd_i0 = pthd0[i];
-            let p_thd_i1 = pthd1[i];
-
+            let st = start[i];
             for j in (i + 1)..=m {
-                let last_idx = j - 1;
-                let t_last = &tasks[order[last_idx]];
-                let sub_e0 = dock_in_e0 + (pe0[j] - p_row_i0) + (pte0[last_idx] - p_te_i0);
-                let sub_e1 = dock_in_e1 + (pe1[j] - p_row_i1) + (pte1[last_idx] - p_te_i1);
-
+                let p = &pos[j];
+                let sub_e0 = st.k_e[0] + p.a[0];
+                let sub_e1 = st.k_e[1] + p.a[1];
                 if sub_e0 > usable_wh && sub_e1 > usable_wh {
                     break;
                 }
-
-                let end_d0 = last_idx & 1;
-                let end_d1 = end_d0 ^ 1;
-                let s0 = sub_e0 + t_last.exit_to_dock_wh[end_d0];
-                let s1 = sub_e1 + t_last.exit_to_dock_wh[end_d1];
-
+                let s0 = sub_e0 + p.ex_e[0];
+                let s1 = sub_e1 + p.ex_e[1];
                 let mut best_se = f64::INFINITY;
                 let mut best_shd = f64::INFINITY;
-                if s0 <= usable_wh + 1e-6 {
+                if s0 <= lim {
                     best_se = s0;
-                    best_shd =
-                        dock_in_hd0 + (pthd0[last_idx] - p_thd_i0) + t_last.exit_to_dock_dist[end_d0];
+                    best_shd = st.k_hd[0] + p.ahd[0] + p.ex_hd[0];
                 }
-                if s1 <= usable_wh + 1e-6 {
-                    let shd1 =
-                        dock_in_hd1 + (pthd1[last_idx] - p_thd_i1) + t_last.exit_to_dock_dist[end_d1];
+                if s1 <= lim {
+                    let shd1 = st.k_hd[1] + p.ahd[1] + p.ex_hd[1];
                     if s1 + 1e-4 * shd1 < best_se + 1e-4 * best_shd {
                         best_se = s1;
                         best_shd = shd1;
@@ -948,6 +944,7 @@ fn build_candidate_orders(tasks: &[Task], spatial: &[usize], stride: usize) -> V
 fn refine_order_local_search(
     tasks: &[CompactTask],
     mut order: Vec<usize>,
+    seed_score: (f64, f64),
     usable_wh: f64,
     tp: &FastTurnParams,
     cfg: &PlannerConfig,
@@ -966,8 +963,8 @@ fn refine_order_local_search(
 
     let mut dirs: Vec<u8> = (0..m).map(|k| (k & 1) as u8).collect();
 
-    let (best_prins_e, best_prins_hd) =
-        evaluate_order_prins_fast(tasks, &order, usable_wh, tp, scratch);
+    // `seed_score` is the already-computed fast Prins score of `order` (no re-evaluation).
+    let (best_prins_e, best_prins_hd) = seed_score;
     let orig_order = order.clone();
     let max_iters = cfg.max_local_search_iters.min(3);
     let max_window = 5usize.min(m);
@@ -1180,7 +1177,7 @@ fn solve_exact_prins_split(
     let dirs = [RowDirection::Forward, RowDirection::Reverse];
 
     // Precompute exact headland turns once per consecutive pair into a single flat waypoint arena.
-    let mut wp_arena: Vec<[f64; 3]> = Vec::with_capacity(m * 48);
+    let mut wp_arena: Vec<[f64; 3]> = Vec::with_capacity(m * 128);
     let mut scratch_wps: Vec<[f64; 3]> = Vec::with_capacity(64);
     let mut scratch_rev: Vec<bool> = Vec::with_capacity(64);
     type ArenaTurn = (TurnEval, u32, u32);
@@ -2001,6 +1998,7 @@ pub fn plan_mission(
             let mut prins_scratch = PrinsFastScratch::with_capacity(tasks.len());
 
             let mut best_fast_score = f64::INFINITY;
+            let mut best_seed_score = (f64::INFINITY, f64::INFINITY);
             let mut best_seed = candidates[0].clone();
             for cand in candidates {
                 let (e, hd) = evaluate_order_prins_fast(
@@ -2013,12 +2011,14 @@ pub fn plan_mission(
                 let sc = e + 1e-4 * hd;
                 if sc < best_fast_score {
                     best_fast_score = sc;
+                    best_seed_score = (e, hd);
                     best_seed = cand;
                 }
             }
             let refined = refine_order_local_search(
                 &compact_tasks,
                 best_seed,
+                best_seed_score,
                 usable_wh,
                 &tp,
                 cfg,

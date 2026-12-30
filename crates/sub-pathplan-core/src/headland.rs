@@ -195,12 +195,15 @@ fn sample_motion_segments_xy_into(
     let mut s_acc = 0.0;
     let inv_r = 1.0 / r;
 
+    let mut last_x = start.x_m;
+    let mut last_y = start.y_m;
     let mut push_xy = |x: f64, y: f64, s_total: f64, rev: bool| {
-        let last = *waypoints.last().unwrap();
-        let dx = x - last[0];
-        let dy = y - last[1];
+        let dx = x - last_x;
+        let dy = y - last_y;
         if dx * dx + dy * dy > 1e-14 {
             waypoints.push([x, y, s_total]);
+            last_x = x;
+            last_y = y;
             if track_reverse {
                 edge_rev.push(rev);
             }
@@ -855,6 +858,62 @@ fn eval_forward_turn_fused(
         }
         let ds_horiz = sqrt_x4(horiz2);
         let dss = sqrt_x4(len2);
+
+        // Branchless 4-lane fast path (vectorizable selects); any degenerate or hazardous lane
+        // falls back to the exact scalar replay below with identical accumulation order.
+        let has_dem = dem.is_some();
+        let mut flag = false;
+        let mut l_wh = [0.0_f64; 4];
+        let mut l_al = [0.0_f64; 4];
+        let mut l_ac = [0.0_f64; 4];
+        for lane in 0..4 {
+            let s = dss[lane];
+            let sh = ds_horiz[lane];
+            let inv_h = 1.0 / sh;
+            let gx = 0.5 * (pgx[lane] + gxs[lane]);
+            let gy = 0.5 * (pgy[lane] + gys[lane]);
+            let cross_pct = if has_dem {
+                100.0 * (gx * (-dys[lane] * inv_h) + gy * (dxs[lane] * inv_h))
+            } else {
+                0.0
+            };
+            let abs_c = fabs(cross_pct);
+            let abs_l = fabs(100.0 * dzs[lane] / sh);
+            // NaN-safe: any NaN fails the `ok` test and takes the exact scalar replay path.
+            let ok = (sh > 1e-9) & (s > 1e-12) & (abs_l <= max_long_lim) & (abs_c <= max_cross_lim);
+            flag |= !ok;
+            let inv_s = 1.0 / s;
+            let p_mech = mg_v * (c_rr * (sh * inv_s) + (dzs[lane] * inv_s));
+            let p_drive = if p_mech >= 0.0 {
+                p_mech * inv_drive
+            } else {
+                p_mech * regen
+            };
+            l_wh[lane] = (p_drive + aux).max(0.0) * (s * inv_v) * inv_3600;
+            l_al[lane] = abs_l;
+            l_ac[lane] = abs_c;
+        }
+        if !flag {
+            for lane in 0..4 {
+                let s = dss[lane];
+                total_dist += s;
+                total_dur += s * inv_v;
+                total_wh += l_wh[lane];
+                if l_al[lane] > max_long {
+                    max_long = l_al[lane];
+                }
+                if l_ac[lane] > max_cross {
+                    max_cross = l_ac[lane];
+                }
+            }
+            prev_x = xs[3];
+            prev_y = ys[3];
+            prev_z = zs[3];
+            prev_gx = gxs[3];
+            prev_gy = gys[3];
+            k += 4;
+            continue;
+        }
 
         for lane in 0..4 {
             let s = dss[lane];
