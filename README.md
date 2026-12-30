@@ -1,6 +1,6 @@
 # SubPathPlan
 
-SubPathPlan is a pure-Rust (`#![no_std]` + `alloc`), MIT-NC-licensed coverage path planner for autonomous field robots on sloped terrain. It plans bounded-curvature headland turns and battery-bounded mission sorties from row polylines, terrain elevation grids, and a charging dock.
+SubPathPlan is a pure-Rust (`#![no_std]` + `alloc`), MITNC-1.1-licensed coverage path planner for autonomous field robots on sloped terrain. It plans bounded-curvature headland turns and battery-bounded mission sorties from row polylines, terrain elevation grids, and a charging dock.
 
 - **Canonical repository:** <https://git.exil.es/algo/SubPathPlan>
 - **GitHub mirror:** <https://github.com/sub-net/SubPathPlan> · **All Sub-Net OSS:** <https://github.com/sub-net>
