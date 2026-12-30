@@ -682,4 +682,37 @@ mod tests {
         );
         let _ = PI;
     }
+
+    #[test]
+    fn large_field_500_rows_scales_cleanly_with_all_invariants() {
+        let num_rows = 500usize;
+        let spacing = 3.2_f64;
+        let len = 100.0_f64;
+        let span_x = ((num_rows - 1) as f64) * spacing;
+        let mut rows = Vec::with_capacity(num_rows);
+        for i in 0..num_rows {
+            let x = (i as f64) * spacing;
+            rows.push(RowPolyline {
+                row_id: (i + 1) as u32,
+                waypoints: vec![[x, 0.0, 0.0], [x, len, 10.0]],
+                width_m: spacing as f32,
+                passes_required: 1,
+            });
+        }
+        let headland = vec![
+            [-12.0, -12.0],
+            [span_x + 12.0, -12.0],
+            [span_x + 12.0, len + 12.0],
+            [-12.0, len + 12.0],
+        ];
+        let dock = [0.5 * span_x, -6.0, 0.0];
+        let robot = RobotProfile {
+            battery_wh: 1200.0,
+            ..RobotProfile::default()
+        };
+        let cfg = PlannerConfig::default();
+        let plan = plan_mission(&rows, &headland, dock, &robot, &cfg).expect("500-row plan succeeds");
+        let report = validate_mission(&rows, &headland, dock, &robot, &cfg, &plan);
+        assert!(report.is_valid, "500-row violations: {:?}", report.violations);
+    }
 }
