@@ -1,5 +1,5 @@
 use alloc::vec::Vec;
-use libm::{atan2, cos, fabs, hypot, sin};
+use libm::{fabs, sqrt};
 
 use crate::types::{
     DemGrid, EnergySample, MissionPlan, PlannerConfig, RobotProfile, SegmentEnergy, SegmentHazard,
@@ -20,8 +20,8 @@ pub fn evaluate_segment_energy(
     let dx = p1[0] - p0[0];
     let dy = p1[1] - p0[1];
     let dz = p1[2] - p0[2];
-    let ds_horiz = hypot(dx, dy);
-    let ds = hypot(ds_horiz, dz);
+    let ds_horiz = sqrt(dx * dx + dy * dy);
+    let ds = sqrt(ds_horiz * ds_horiz + dz * dz);
 
     let cross_pct = cross_slope_pct as f64;
     if ds <= 1e-12 {
@@ -66,13 +66,16 @@ pub fn evaluate_segment_energy(
         });
     }
 
-    let alpha = atan2(dz, ds_horiz);
+    // Exact trigonometric identities for `alpha = atan2(dz, ds_horiz)`:
+    // `cos(alpha) = ds_horiz / ds`, `sin(alpha) = dz / ds`.
+    let cos_a = ds_horiz / ds;
+    let sin_a = dz / ds;
     let mass = robot.mass_kg as f64;
     let c_rr = robot.rolling_coeff as f64;
     let v = (speed_m_s as f64).max(1e-6);
 
-    let f_roll = c_rr * mass * GRAVITY_M_S2 * cos(alpha);
-    let f_grade = mass * GRAVITY_M_S2 * sin(alpha);
+    let f_roll = c_rr * mass * GRAVITY_M_S2 * cos_a;
+    let f_grade = mass * GRAVITY_M_S2 * sin_a;
     let p_mech = (f_roll + f_grade) * v;
     let p_drive = if p_mech >= 0.0 {
         p_mech / (robot.drive_efficiency as f64)
@@ -124,12 +127,11 @@ pub(crate) fn evaluate_polyline(
         let cross_pct = if let Some(grid) = dem {
             let dx = p1[0] - p0[0];
             let dy = p1[1] - p0[1];
-            if hypot(dx, dy) > 1e-9 {
-                let heading = atan2(dy, dx);
-                let mx = 0.5 * (p0[0] + p1[0]);
-                let my = 0.5 * (p0[1] + p1[1]);
-                let (_, cross) = grid.sample_slopes(mx, my, heading);
-                cross as f32
+            let horiz = sqrt(dx * dx + dy * dy);
+            if horiz > 1e-9 {
+                let (dz_dx, dz_dy) = grid.sample_gradient(0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1]));
+                // Left normal to heading `(dx/horiz, dy/horiz)` is `(-dy/horiz, dx/horiz)`.
+                (100.0 * (dz_dx * (-dy / horiz) + dz_dy * (dx / horiz))) as f32
             } else {
                 0.0
             }

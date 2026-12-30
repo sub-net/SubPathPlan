@@ -3,14 +3,14 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::f64::consts::PI;
-use libm::{atan2, ceil, cos, fabs, hypot, sin};
+use libm::{atan2, ceil, cos, fabs, hypot, sin, sqrt};
 
 use crate::energy::{evaluate_polyline, headland_scrub_energy_wh, soc_pct_after_energy};
 use crate::geometry::{
-    angle_diff, dist_2d, heading_2d, max_polyline_curvature, polyline_inside_polygon,
-    signed_distance_to_polygon, validate_headland_polygon,
+    angle_diff, dist_2d, heading_2d, max_polyline_curvature, validate_headland_polygon,
+    HeadlandChecker,
 };
-use crate::headland::{plan_headland_transit, plan_headland_turn};
+use crate::headland::{plan_headland_transit, plan_headland_turn_checked};
 use crate::types::{
     DemGrid, HeadlandTurn, MissionPlan, PlanError, PlanWarning, PlannedSegment, PlannerConfig,
     Pose2D, RobotProfile, RoutingStrategy, RowDirection, RowPolyline, SegmentKind, SortiePlan,
@@ -44,6 +44,9 @@ struct Task {
     rev_entry: Pose2D,
     /// Pose when exiting the row in Reverse direction (`waypoints[1] -> waypoints[0]`).
     rev_exit: Pose2D,
+    /// Precomputed unit tangent vectors `(cos(h), sin(h))` for `[Forward, Reverse]` entry/exit.
+    entry_dir: [[f64; 2]; 2],
+    exit_dir: [[f64; 2]; 2],
     /// Midpoint XY for spatial ordering.
     midpoint: [f64; 2],
     /// Precomputed dock transits: [0]=Forward, [1]=Reverse.
@@ -152,7 +155,7 @@ fn validate_config(cfg: &PlannerConfig) -> Result<(), PlanError> {
 
 fn validate_rows(
     rows: &[RowPolyline],
-    headland_boundary: &[[f64; 2]],
+    checker: HeadlandChecker<'_>,
     dock_xyz_m: [f64; 3],
 ) -> Result<(), PlanError> {
     if rows.is_empty() {
@@ -163,7 +166,7 @@ fn validate_rows(
             "dock_xyz_m contains non-finite coordinate",
         )));
     }
-    if signed_distance_to_polygon([dock_xyz_m[0], dock_xyz_m[1]], headland_boundary) < -1e-6 {
+    if checker.signed_distance([dock_xyz_m[0], dock_xyz_m[1]]) < -1e-6 {
         return Err(PlanError::InvalidHeadlandBoundary(String::from(
             "dock lies outside headland boundary",
         )));
@@ -212,8 +215,8 @@ fn validate_rows(
         }
         let first = row.waypoints[0];
         let last = row.waypoints[row.waypoints.len() - 1];
-        if signed_distance_to_polygon([first[0], first[1]], headland_boundary) < -1e-6
-            || signed_distance_to_polygon([last[0], last[1]], headland_boundary) < -1e-6
+        if checker.signed_distance([first[0], first[1]]) < -1e-6
+            || checker.signed_distance([last[0], last[1]]) < -1e-6
         {
             return Err(PlanError::InvalidRowGeometry {
                 row_id: row.row_id,
@@ -280,7 +283,7 @@ fn build_task_from_waypoints(
     pass_index: u8,
     fwd_waypoints: Vec<[f64; 3]>,
     field_bbox: [f64; 4],
-    headland_boundary: &[[f64; 2]],
+    checker: HeadlandChecker<'_>,
     dock_xyz_m: [f64; 3],
     robot: &RobotProfile,
     cfg: &PlannerConfig,
@@ -363,7 +366,7 @@ fn build_task_from_waypoints(
         dock_xyz_m,
         fwd_waypoints[0],
         field_bbox,
-        headland_boundary,
+        checker,
         robot,
         cfg,
     )
@@ -372,7 +375,7 @@ fn build_task_from_waypoints(
         dock_xyz_m,
         rev_waypoints[0],
         field_bbox,
-        headland_boundary,
+        checker,
         robot,
         cfg,
     )
@@ -381,7 +384,7 @@ fn build_task_from_waypoints(
         fwd_waypoints[n - 1],
         dock_xyz_m,
         field_bbox,
-        headland_boundary,
+        checker,
         robot,
         cfg,
     )
@@ -390,11 +393,20 @@ fn build_task_from_waypoints(
         rev_waypoints[n - 1],
         dock_xyz_m,
         field_bbox,
-        headland_boundary,
+        checker,
         robot,
         cfg,
     )
     .map_err(map_transit_err)?;
+
+    let entry_dir = [
+        [cos(fwd_entry.heading_rad), sin(fwd_entry.heading_rad)],
+        [cos(rev_entry.heading_rad), sin(rev_entry.heading_rad)],
+    ];
+    let exit_dir = [
+        [cos(fwd_exit.heading_rad), sin(fwd_exit.heading_rad)],
+        [cos(rev_exit.heading_rad), sin(rev_exit.heading_rad)],
+    ];
 
     Ok(Task {
         row_id,
@@ -415,6 +427,8 @@ fn build_task_from_waypoints(
         fwd_exit,
         rev_entry,
         rev_exit,
+        entry_dir,
+        exit_dir,
         midpoint,
         dock_to_entry: [
             TransitCache {
@@ -455,7 +469,8 @@ fn build_task_from_waypoints(
     })
 }
 
-/// Fast analytical O(1) turn energy + distance estimator used during local search over permutations.
+/// Fast trig-free analytical O(1) turn energy + distance estimator used during search.
+#[inline]
 fn estimate_turn_cost_fast(
     from: &Task,
     dir_a: RowDirection,
@@ -464,6 +479,8 @@ fn estimate_turn_cost_fast(
     robot: &RobotProfile,
     cfg: &PlannerConfig,
 ) -> (f64, f64) {
+    let di_a = Task::dir_idx(dir_a);
+    let di_b = Task::dir_idx(dir_b);
     let p_exit = from.exit_pose(dir_a);
     let p_entry = to.entry_pose(dir_b);
     let z_exit = from.exit_z(dir_a);
@@ -471,12 +488,24 @@ fn estimate_turn_cost_fast(
 
     let dx = p_entry.x_m - p_exit.x_m;
     let dy = p_entry.y_m - p_exit.y_m;
-    let chord = hypot(dx, dy);
-    let dth = fabs(angle_diff(p_entry.heading_rad, p_exit.heading_rad));
+    let chord = sqrt(dx * dx + dy * dy);
+
+    let ea = from.exit_dir[di_a];
+    let eb = to.entry_dir[di_b];
+    let dot_dir = (ea[0] * eb[0] + ea[1] * eb[1]).clamp(-1.0, 1.0);
+    // Avoid `acos` on the dominant anti-parallel (U-turn) and co-linear cases.
+    let dth = if dot_dir <= -0.999 {
+        PI
+    } else if dot_dir >= 0.999 {
+        0.0
+    } else {
+        // Monotone approximation accurate within ~0.04 rad for screening; exact turns are materialized later.
+        (1.0 - dot_dir) * (0.5 * PI)
+    };
     let r = robot.min_turn_radius_m as f64;
 
     // Penalize cross-field opposite-end transitions (they would need to route around the field).
-    let fwd_proj = dx * cos(p_exit.heading_rad) + dy * sin(p_exit.heading_rad);
+    let fwd_proj = dx * ea[0] + dy * ea[1];
     let cross_field_pen = if fwd_proj < -20.0 {
         fabs(fwd_proj) * 2.0
     } else {
@@ -486,7 +515,7 @@ fn estimate_turn_cost_fast(
     let (arc_len, turn_ang, rev_mult) = if r <= 1e-9 {
         (chord + cross_field_pen, dth.max(0.5 * PI), 1.0)
     } else if dth > 2.2 && chord < 2.0 * r {
-        // Tight U-turn (< 2*R): either Omega/Bulb (longer forward arc) or Fishtail K-turn (reverse penalty).
+        // Tight U-turn (< 2*R): either Omega/Bulb (longer forward arc) or Fishtail K-turn.
         let omega_len = r * (PI + 1.5);
         let fishtail_len = PI * r + (2.0 * r - chord).max(0.0);
         let rev_p = (cfg.reverse_penalty_factor as f64).max(1.0);
@@ -501,15 +530,16 @@ fn estimate_turn_cost_fast(
     };
 
     let dz = z_entry - z_exit;
-    let alpha = if arc_len > 1e-6 {
-        atan2(dz, arc_len)
+    let ds = sqrt(arc_len * arc_len + dz * dz);
+    let (cos_a, sin_a) = if ds > 1e-9 {
+        (arc_len / ds, dz / ds)
     } else {
-        0.0
+        (1.0, 0.0)
     };
     let mass = robot.mass_kg as f64;
     let v = (robot.headland_speed_m_s as f64).max(0.1);
-    let f_roll = (robot.rolling_coeff as f64) * mass * crate::types::GRAVITY_M_S2 * cos(alpha);
-    let f_grade = mass * crate::types::GRAVITY_M_S2 * sin(alpha);
+    let f_roll = (robot.rolling_coeff as f64) * mass * crate::types::GRAVITY_M_S2 * cos_a;
+    let f_grade = mass * crate::types::GRAVITY_M_S2 * sin_a;
     let p_mech = (f_roll + f_grade) * v;
     let p_drive = if p_mech >= 0.0 {
         p_mech / (robot.drive_efficiency as f64)
@@ -517,7 +547,7 @@ fn estimate_turn_cost_fast(
         p_mech * (robot.regen_efficiency as f64)
     };
     let p_total = (p_drive + (robot.aux_power_w as f64)).max(0.0);
-    let dur = arc_len / v;
+    let dur = ds / v;
     let slope_pct = if arc_len > 1e-6 {
         100.0 * fabs(dz) / arc_len
     } else {
@@ -612,20 +642,36 @@ fn evaluate_order_prins_fast(
     (dp_e[m], dp_hd[m])
 }
 
-/// Generates a local race-track skip-row permutation of `0..len` (for `stride == 2`)
-/// starting at `0` and finishing at `1` (near the entry side) with every consecutive jump
-/// having `|delta| >= 2` for all `len >= 5`.
-fn racetrack_slice_indices(len: usize) -> Vec<usize> {
+/// Writes a local race-track skip-row permutation of `0..len` (for `stride == 2`)
+/// into `v` without allocating when `v` has sufficient capacity.
+fn racetrack_slice_indices_into(len: usize, v: &mut Vec<usize>) {
+    v.clear();
     match len {
-        0 => Vec::new(),
-        1 => vec![0],
-        2 => vec![0, 1],
-        3 => vec![0, 2, 1],
-        4 => vec![0, 2, 3, 1],
-        5 => vec![0, 2, 4, 1, 3],
-        n if n % 2 == 0 => {
-            // [0, 2, ..., n-6, n-3, n-1, n-4, n-2, n-5, ..., 3, 1]
-            let mut v = Vec::with_capacity(n);
+        0 => {}
+        1 => v.push(0),
+        2 => {
+            v.push(0);
+            v.push(1);
+        }
+        3 => {
+            v.push(0);
+            v.push(2);
+            v.push(1);
+        }
+        4 => {
+            v.push(0);
+            v.push(2);
+            v.push(3);
+            v.push(1);
+        }
+        5 => {
+            v.push(0);
+            v.push(2);
+            v.push(4);
+            v.push(1);
+            v.push(3);
+        }
+        n if (n & 1) == 0 => {
             let mut k = 0;
             while k + 6 <= n {
                 v.push(k);
@@ -643,11 +689,8 @@ fn racetrack_slice_indices(len: usize) -> Vec<usize> {
                 }
                 back -= 2;
             }
-            v
         }
         n => {
-            // Odd n >= 7: [0, 2, ..., n-1, n-4, n-2, n-6, ..., 3, 1]
-            let mut v = Vec::with_capacity(n);
             let mut k = 0;
             while k < n {
                 v.push(k);
@@ -665,7 +708,6 @@ fn racetrack_slice_indices(len: usize) -> Vec<usize> {
                     back -= 2;
                 }
             }
-            v
         }
     }
 }
@@ -731,16 +773,16 @@ fn eval_sortie_slice_fast(
 }
 
 /// Materializes a single sortie from an explicit ordered slice of task indices, choosing the
-/// optimal per-row directions via exact 2-state Viterbi DP and exact `plan_headland_turn`.
+/// optimal per-row directions via exact 2-state Viterbi DP and exact `plan_headland_turn_checked`.
 #[allow(clippy::type_complexity)]
 fn materialize_exact_sortie_slice(
     tasks: &[Task],
     slice_order: &[usize],
-    headland_boundary: &[[f64; 2]],
+    checker: HeadlandChecker<'_>,
     usable_wh: f64,
     robot: &RobotProfile,
     cfg: &PlannerConfig,
-) -> Option<(f64, f64, Vec<(usize, RowDirection, Option<HeadlandTurn>)>)> {
+) -> Option<(f64, f64, Vec<SortieItem>)> {
     let len = slice_order.len();
     if len == 0 {
         return None;
@@ -752,12 +794,12 @@ fn materialize_exact_sortie_slice(
         let b = &tasks[slice_order[u + 1]];
         let mut mat: [[Option<HeadlandTurn>; 2]; 2] = [[None, None], [None, None]];
         for &(di_a, di_b) in &[(0usize, 1usize), (1usize, 0usize)] {
-            if let Ok(t) = plan_headland_turn(
+            if let Ok(t) = plan_headland_turn_checked(
                 a.exit_pose(dirs[di_a]),
                 a.exit_z(dirs[di_a]),
                 b.entry_pose(dirs[di_b]),
                 b.entry_z(dirs[di_b]),
-                headland_boundary,
+                checker,
                 robot,
                 cfg,
                 false,
@@ -774,14 +816,12 @@ fn materialize_exact_sortie_slice(
         t0.dock_to_entry[1].wh + t0.rev_wh,
     ];
     let mut sub_hd = [t0.dock_to_entry[0].dist, t0.dock_to_entry[1].dist];
-    let mut paths: [Vec<RowDirection>; 2] =
-        [vec![RowDirection::Forward], vec![RowDirection::Reverse]];
+    let mut back_dir: Vec<[u8; 2]> = vec![[0, 0]; len];
 
     for u in 1..len {
         let cur = &tasks[slice_order[u]];
         let mut next_e = [f64::INFINITY; 2];
         let mut next_hd = [f64::INFINITY; 2];
-        let mut next_paths: [Vec<RowDirection>; 2] = [Vec::new(), Vec::new()];
         for (di_next, &d_next) in dirs.iter().enumerate() {
             let row_e = cur.row_wh(d_next);
             for di_prev in 0..2 {
@@ -793,16 +833,13 @@ fn materialize_exact_sortie_slice(
                     if ce < next_e[di_next] {
                         next_e[di_next] = ce;
                         next_hd[di_next] = sub_hd[di_prev] + (turn.distance_m as f64);
-                        let mut p = paths[di_prev].clone();
-                        p.push(d_next);
-                        next_paths[di_next] = p;
+                        back_dir[u][di_next] = di_prev as u8;
                     }
                 }
             }
         }
         sub_e = next_e;
         sub_hd = next_hd;
-        paths = next_paths;
     }
 
     let t_last = &tasks[slice_order[len - 1]];
@@ -817,14 +854,18 @@ fn materialize_exact_sortie_slice(
             best_di = Some(di);
         }
     }
-    let di = best_di?;
-    let chosen_dirs = &paths[di];
+    let mut cur_di = best_di?;
+    let mut chosen_dirs = vec![RowDirection::Forward; len];
+    for u in (0..len).rev() {
+        chosen_dirs[u] = dirs[cur_di];
+        cur_di = back_dir[u][cur_di] as usize;
+    }
     let mut items = Vec::with_capacity(len);
     for u in 0..len {
         let turn = if u == 0 {
             None
         } else {
-            turns[u - 1][Task::dir_idx(chosen_dirs[u - 1])][Task::dir_idx(chosen_dirs[u])].clone()
+            turns[u - 1][Task::dir_idx(chosen_dirs[u - 1])][Task::dir_idx(chosen_dirs[u])].take()
         };
         items.push((slice_order[u], chosen_dirs[u], turn));
     }
@@ -833,46 +874,41 @@ fn materialize_exact_sortie_slice(
 
 /// Builds sortie-aligned race-track sorties directly via Prins Split DP + exact verification,
 /// ensuring zero cross-block headland jumps.
-#[allow(clippy::type_complexity)]
 fn solve_racetrack_sorties_exact(
     tasks: &[Task],
     spatial: &[usize],
-    headland_boundary: &[[f64; 2]],
+    checker: HeadlandChecker<'_>,
     usable_wh: f64,
     robot: &RobotProfile,
     cfg: &PlannerConfig,
-) -> Option<Vec<Vec<(usize, RowDirection, Option<HeadlandTurn>)>>> {
+) -> Option<RawSorties> {
     let m = spatial.len();
     if m < 6 {
         return None;
     }
-    let mut best_plan: Option<(f64, Vec<Vec<(usize, RowDirection, Option<HeadlandTurn>)>>)> = None;
-    for margin_scale in [1.0_f64, 0.97_f64] {
+    let mut perm_buf: Vec<usize> = Vec::with_capacity(28);
+    for margin_scale in [1.0_f64, 0.96_f64] {
         let eff_budget = usable_wh * margin_scale;
         let Some(blocks) = plan_racetrack_blocks_dp(tasks, spatial, eff_budget, robot, cfg) else {
             continue;
         };
         let mut sorties = Vec::with_capacity(blocks.len());
         let mut ok = true;
-        let mut tot_e = 0.0;
-        let mut tot_hd = 0.0;
         for (i, j, mirrored) in blocks {
             let len = j - i;
-            let perm = racetrack_slice_indices(len);
-            let slice_order: Vec<usize> = perm
-                .into_iter()
-                .map(|idx| spatial[i + if mirrored { len - 1 - idx } else { idx }])
+            racetrack_slice_indices_into(len, &mut perm_buf);
+            let slice_order: Vec<usize> = perm_buf
+                .iter()
+                .map(|&idx| spatial[i + if mirrored { len - 1 - idx } else { idx }])
                 .collect();
-            if let Some((se, shd, items)) = materialize_exact_sortie_slice(
+            if let Some((_, _, items)) = materialize_exact_sortie_slice(
                 tasks,
                 &slice_order,
-                headland_boundary,
+                checker,
                 usable_wh,
                 robot,
                 cfg,
             ) {
-                tot_e += se;
-                tot_hd += shd;
                 sorties.push(items);
             } else {
                 ok = false;
@@ -880,18 +916,10 @@ fn solve_racetrack_sorties_exact(
             }
         }
         if ok {
-            let sc = tot_e + 1e-4 * tot_hd;
-            let replace = match &best_plan {
-                None => true,
-                Some((cur_sc, _)) => sc < *cur_sc,
-            };
-            if replace {
-                best_plan = Some((sc, sorties));
-            }
-            break;
+            return Some(sorties);
         }
     }
-    best_plan.map(|(_, s)| s)
+    None
 }
 
 fn plan_racetrack_blocks_dp(
@@ -912,6 +940,7 @@ fn plan_racetrack_blocks_dp(
     dp_e[0] = 0.0;
     dp_hd[0] = 0.0;
 
+    let mut perm_buf: Vec<usize> = Vec::with_capacity(max_sortie_rows);
     let mut slice_buf: Vec<usize> = Vec::with_capacity(max_sortie_rows);
 
     for i in 0..m {
@@ -921,11 +950,11 @@ fn plan_racetrack_blocks_dp(
         let j_hi = (i + max_sortie_rows).min(m);
         for j in (i + 1)..=j_hi {
             let len = j - i;
-            let perm = racetrack_slice_indices(len);
+            racetrack_slice_indices_into(len, &mut perm_buf);
             let mut any_fit = false;
             for mirrored in [false, true] {
                 slice_buf.clear();
-                for &idx in &perm {
+                for &idx in &perm_buf {
                     let mapped = if mirrored { len - 1 - idx } else { idx };
                     slice_buf.push(spatial[i + mapped]);
                 }
@@ -962,28 +991,6 @@ fn plan_racetrack_blocks_dp(
     Some(blocks)
 }
 
-/// Builds a sortie-aligned race-track global ordering by running Prins Split DP over contiguous
-/// spatial slices where each slice is internally ordered as a return-to-near-side skip-row loop.
-fn build_sortie_aligned_racetrack_order(
-    tasks: &[Task],
-    spatial: &[usize],
-    usable_wh: f64,
-    robot: &RobotProfile,
-    cfg: &PlannerConfig,
-) -> Option<Vec<usize>> {
-    let blocks = plan_racetrack_blocks_dp(tasks, spatial, usable_wh, robot, cfg)?;
-    let mut order = Vec::with_capacity(spatial.len());
-    for (i, j, mirrored) in blocks {
-        let len = j - i;
-        let perm = racetrack_slice_indices(len);
-        for idx in perm {
-            let mapped = if mirrored { len - 1 - idx } else { idx };
-            order.push(spatial[i + mapped]);
-        }
-    }
-    Some(order)
-}
-
 fn candidates_spatial_order(tasks: &[Task]) -> Option<Vec<usize>> {
     let m = tasks.len();
     if m < 2 {
@@ -1018,38 +1025,13 @@ fn candidates_spatial_order(tasks: &[Task]) -> Option<Vec<usize>> {
 /// full-field skip-row Boustrophedon, and spatial sweep.
 fn build_candidate_orders(
     tasks: &[Task],
-    usable_wh: f64,
+    spatial: &[usize],
     robot: &RobotProfile,
-    cfg: &PlannerConfig,
-) -> Vec<Vec<usize>> {
+) -> (Vec<Vec<usize>>, usize) {
     let m = tasks.len();
     if m <= 1 {
-        return vec![(0..m).collect()];
+        return (vec![(0..m).collect()], 1);
     }
-
-    // Compute mean row direction and sort tasks along the perpendicular cross-row axis.
-    let mut sum_cx = 0.0;
-    let mut sum_cy = 0.0;
-    for t in tasks {
-        sum_cx += cos(t.fwd_entry.heading_rad);
-        sum_cy += sin(t.fwd_entry.heading_rad);
-    }
-    let mean_h = if hypot(sum_cx, sum_cy) > 1e-6 {
-        atan2(sum_cy, sum_cx)
-    } else {
-        tasks[0].fwd_entry.heading_rad
-    };
-    let perp_x = sin(mean_h);
-    let perp_y = -cos(mean_h);
-
-    let mut spatial: Vec<usize> = (0..m).collect();
-    spatial.sort_by(|&a, &b| {
-        let pa = tasks[a].midpoint[0] * perp_x + tasks[a].midpoint[1] * perp_y;
-        let pb = tasks[b].midpoint[0] * perp_x + tasks[b].midpoint[1] * perp_y;
-        pa.total_cmp(&pb)
-            .then_with(|| tasks[a].row_id.cmp(&tasks[b].row_id))
-            .then_with(|| tasks[a].pass_index.cmp(&tasks[b].pass_index))
-    });
 
     // Estimate median adjacent cross-row spacing.
     let mut spacings: Vec<f64> = Vec::with_capacity(m);
@@ -1075,22 +1057,10 @@ fn build_candidate_orders(
 
     let mut candidates: Vec<Vec<usize>> = Vec::new();
     // 1. Plain spatial sweep.
-    candidates.push(spatial.clone());
+    candidates.push(spatial.to_vec());
 
     if stride > 1 {
-        // 2. Sortie-aligned race-track skip-row Boustrophedon (Prins Split over race-track slices).
-        if stride == 2 {
-            if let Some(rt_order) =
-                build_sortie_aligned_racetrack_order(tasks, &spatial, usable_wh, robot, cfg)
-            {
-                candidates.push(rt_order);
-            }
-        }
-
-        // 3. Race-track return-to-near-side skip-row Boustrophedon blocks (for stride == 2).
-        // Each even block of size B >= 6 visits [0, 2, ..., B-6, B-3, B-1, B-4, B-2, B-5, ..., 3, 1],
-        // guaranteeing every intra-block turn has |gap| in {2, 3} (100% forward Dubins, zero fishtails)
-        // AND finishing the block at index 1 right next to the entry side (minimizing dock return transit!).
+        // 2. Race-track return-to-near-side skip-row Boustrophedon blocks (for stride == 2).
         if stride == 2 {
             for block_sz in [8usize, 12, 16] {
                 let mut order = Vec::with_capacity(m);
@@ -1139,29 +1109,29 @@ fn build_candidate_orders(
                 rev_order.reverse();
                 candidates.push(rev_order);
             }
-        }
-
-        // 3. General local-block skip-row Boustrophedon for any stride >= 2.
-        for mult in [3usize, 6usize] {
-            let block_sz = (mult * stride).max(2 * stride + 2);
-            let mut order = Vec::with_capacity(m);
-            let mut base = 0;
-            while base < m {
-                let end = (base + block_sz).min(m);
-                let len = end - base;
-                for rem in 0..stride {
-                    let mut k = rem;
-                    while k < len {
-                        order.push(spatial[base + k]);
-                        k += stride;
+        } else {
+            // 3. General local-block skip-row Boustrophedon for stride >= 3.
+            for mult in [3usize, 6usize] {
+                let block_sz = (mult * stride).max(2 * stride + 2);
+                let mut order = Vec::with_capacity(m);
+                let mut base = 0;
+                while base < m {
+                    let end = (base + block_sz).min(m);
+                    let len = end - base;
+                    for rem in 0..stride {
+                        let mut k = rem;
+                        while k < len {
+                            order.push(spatial[base + k]);
+                            k += stride;
+                        }
                     }
+                    base = end;
                 }
-                base = end;
+                candidates.push(order.clone());
+                let mut rev_order = order;
+                rev_order.reverse();
+                candidates.push(rev_order);
             }
-            candidates.push(order.clone());
-            let mut rev_order = order;
-            rev_order.reverse();
-            candidates.push(rev_order);
         }
 
         // 4. Full-field skip-row Boustrophedon.
@@ -1176,12 +1146,12 @@ fn build_candidate_orders(
         candidates.push(full_skip);
     }
 
-    // 4. Reverse spatial sweep.
-    let mut rev_spatial = spatial;
+    // 5. Reverse spatial sweep.
+    let mut rev_spatial = spatial.to_vec();
     rev_spatial.reverse();
     candidates.push(rev_spatial);
 
-    candidates
+    (candidates, stride)
 }
 
 /// Refines a row ordering with fast O(1)-delta 2-Opt and Or-Opt on the giant tour
@@ -1273,8 +1243,10 @@ fn refine_order_local_search(
             }
         }
 
-        // 3. O(1)-delta windowed Or-Opt (relocate single task within ±4 positions).
+        // 3. O(1)-delta windowed Or-Opt (relocate single task within ±4 positions; zero heap alloc).
         if m >= 4 {
+            let mut sub_o = [0usize; 12];
+            let mut sub_d = [RowDirection::Forward; 12];
             for i in 0..m {
                 let lo = i.saturating_sub(4);
                 let hi = (i + 4).min(m - 1);
@@ -1284,23 +1256,36 @@ fn refine_order_local_search(
                     if dest == i {
                         continue;
                     }
-                    // Evaluate only the local sub-window [w_lo..=w_hi].
                     let w_lo = i.min(dest).saturating_sub(1);
                     let w_hi = (i.max(dest) + 1).min(m - 1);
+                    let w_len = w_hi - w_lo + 1;
                     let mut old_c = 0.0;
                     for u in w_lo..w_hi {
                         old_c += edge_cost(order[u], dirs[u], order[u + 1], dirs[u + 1]);
                     }
-                    let mut sub_o: Vec<usize> = order[w_lo..=w_hi].to_vec();
-                    let mut sub_d: Vec<RowDirection> = dirs[w_lo..=w_hi].to_vec();
                     let rel_i = i - w_lo;
                     let rel_dest = dest - w_lo;
-                    let elem_o = sub_o.remove(rel_i);
-                    let elem_d = sub_d.remove(rel_i);
-                    sub_o.insert(rel_dest, elem_o);
-                    sub_d.insert(rel_dest, elem_d);
+                    // Build shifted window in stack buffer without allocating.
+                    let mut dst_pos = 0usize;
+                    for src_pos in 0..w_len {
+                        if src_pos == rel_i {
+                            continue;
+                        }
+                        if dst_pos == rel_dest {
+                            sub_o[dst_pos] = order[i];
+                            sub_d[dst_pos] = dirs[i];
+                            dst_pos += 1;
+                        }
+                        sub_o[dst_pos] = order[w_lo + src_pos];
+                        sub_d[dst_pos] = dirs[w_lo + src_pos];
+                        dst_pos += 1;
+                    }
+                    if dst_pos == rel_dest {
+                        sub_o[dst_pos] = order[i];
+                        sub_d[dst_pos] = dirs[i];
+                    }
                     let mut new_c = 0.0;
-                    for u in 0..(sub_o.len() - 1) {
+                    for u in 0..(w_len - 1) {
                         new_c += edge_cost(sub_o[u], sub_d[u], sub_o[u + 1], sub_d[u + 1]);
                     }
                     let delta = new_c - old_c;
@@ -1336,36 +1321,32 @@ fn refine_order_local_search(
 
 /// Runs exact Joint Direction-Aware Prins Split DP using exact materialized headland turns
 /// and dock transits, returning the optimal list of sorties `(task_idx, direction, optional_turn_from_prev)`.
-#[allow(clippy::type_complexity)]
 fn solve_exact_prins_split(
     tasks: &[Task],
     order: &[usize],
-    headland_boundary: &[[f64; 2]],
+    checker: HeadlandChecker<'_>,
     usable_wh: f64,
     robot: &RobotProfile,
     cfg: &PlannerConfig,
-) -> Result<Vec<Vec<(usize, RowDirection, Option<HeadlandTurn>)>>, PlanError> {
+) -> Result<RawSorties, PlanError> {
     let m = order.len();
     let dirs = [RowDirection::Forward, RowDirection::Reverse];
 
     // Precompute exact headland turns for consecutive pairs in `order`: `turns[u][d_prev][d_next]`.
-    // Skip same-direction cross-field jumps (> 40 m) when an opposite-direction turn at the same
-    // headland end already exists, avoiding needless sampling of cross-field arcs.
     let mut turns: Vec<[[Option<HeadlandTurn>; 2]; 2]> = Vec::with_capacity(m.saturating_sub(1));
     for u in 0..m.saturating_sub(1) {
         let a = &tasks[order[u]];
         let b = &tasks[order[u + 1]];
         let mut mat: [[Option<HeadlandTurn>; 2]; 2] = [[None, None], [None, None]];
-        // Opposite directions first (headland U-turns at same end of rows).
         for &(di_a, di_b) in &[(0usize, 1usize), (1usize, 0usize)] {
             let da = dirs[di_a];
             let db = dirs[di_b];
-            if let Ok(t) = plan_headland_turn(
+            if let Ok(t) = plan_headland_turn_checked(
                 a.exit_pose(da),
                 a.exit_z(da),
                 b.entry_pose(db),
                 b.entry_z(db),
-                headland_boundary,
+                checker,
                 robot,
                 cfg,
                 false,
@@ -1373,7 +1354,6 @@ fn solve_exact_prins_split(
                 mat[di_a][di_b] = Some(t);
             }
         }
-        // Same-direction transitions only when endpoints are reasonably close or no U-turn exists.
         let has_uturn = mat[0][1].is_some() || mat[1][0].is_some();
         for &(di_a, di_b) in &[(0usize, 0usize), (1usize, 1usize)] {
             let da = dirs[di_a];
@@ -1384,12 +1364,12 @@ fn solve_exact_prins_split(
             if has_uturn && chord > 40.0 {
                 continue;
             }
-            if let Ok(t) = plan_headland_turn(
+            if let Ok(t) = plan_headland_turn_checked(
                 p_exit,
                 a.exit_z(da),
                 p_entry,
                 b.entry_z(db),
-                headland_boundary,
+                checker,
                 robot,
                 cfg,
                 false,
@@ -1403,6 +1383,7 @@ fn solve_exact_prins_split(
     let mut dp_e = vec![f64::INFINITY; m + 1];
     let mut dp_hd = vec![f64::INFINITY; m + 1];
     let mut parent: Vec<Option<(usize, Vec<RowDirection>)>> = vec![None; m + 1];
+    let mut back_dir: Vec<[u8; 2]> = Vec::with_capacity(64);
     dp_e[0] = 0.0;
     dp_hd[0] = 0.0;
 
@@ -1416,18 +1397,15 @@ fn solve_exact_prins_split(
             t_first.dock_to_entry[1].wh + t_first.rev_wh,
         ];
         let mut sub_hd = [t_first.dock_to_entry[0].dist, t_first.dock_to_entry[1].dist];
-        // Track chosen direction path inside the current candidate sortie `i..j`.
-        let mut dir_paths: [Vec<RowDirection>; 2] = [
-            vec![RowDirection::Forward],
-            vec![RowDirection::Reverse],
-        ];
+        back_dir.clear();
+        back_dir.push([0, 0]);
 
         for j in (i + 1)..=m {
             let t_last = &tasks[order[j - 1]];
             if j > i + 1 {
                 let mut next_e = [f64::INFINITY; 2];
                 let mut next_hd = [f64::INFINITY; 2];
-                let mut next_paths: [Vec<RowDirection>; 2] = [Vec::new(), Vec::new()];
+                let mut step_back = [0u8; 2];
                 let pair_turns = &turns[j - 2];
 
                 for (di_next, &d_next) in dirs.iter().enumerate() {
@@ -1441,16 +1419,14 @@ fn solve_exact_prins_split(
                             if cand_e < next_e[di_next] {
                                 next_e[di_next] = cand_e;
                                 next_hd[di_next] = sub_hd[di_prev] + (turn.distance_m as f64);
-                                let mut p = dir_paths[di_prev].clone();
-                                p.push(d_next);
-                                next_paths[di_next] = p;
+                                step_back[di_next] = di_prev as u8;
                             }
                         }
                     }
                 }
                 sub_e = next_e;
                 sub_hd = next_hd;
-                dir_paths = next_paths;
+                back_dir.push(step_back);
             }
 
             let mut any_under = false;
@@ -1465,7 +1441,15 @@ fn solve_exact_prins_split(
                     if cand_e + 1e-4 * cand_hd < dp_e[j] + 1e-4 * dp_hd[j] {
                         dp_e[j] = cand_e;
                         dp_hd[j] = cand_hd;
-                        parent[j] = Some((i, dir_paths[di].clone()));
+                        // Reconstruct direction slice only when DP strictly improves.
+                        let slen = j - i;
+                        let mut chosen = vec![RowDirection::Forward; slen];
+                        let mut cur_d = di;
+                        for k in (0..slen).rev() {
+                            chosen[k] = dirs[cur_d];
+                            cur_d = back_dir[k][cur_d] as usize;
+                        }
+                        parent[j] = Some((i, chosen));
                     }
                 }
             }
@@ -1476,7 +1460,6 @@ fn solve_exact_prins_split(
     }
 
     if !dp_e[m].is_finite() {
-        // Identify the offending single task if one exceeds usable battery.
         for &idx in order {
             let t = &tasks[idx];
             let req_fwd = t.dock_to_entry[0].wh + t.fwd_wh + t.exit_to_dock[0].wh;
@@ -1497,11 +1480,10 @@ fn solve_exact_prins_split(
         });
     }
 
-    // Reconstruct sorties backwards from `m` to `0`.
-    let mut sorties_rev: Vec<Vec<(usize, RowDirection, Option<HeadlandTurn>)>> = Vec::new();
+    let mut sorties_rev: RawSorties = Vec::new();
     let mut cur = m;
     while cur > 0 {
-        let (prev, chosen_dirs) = parent[cur].clone().ok_or_else(|| {
+        let (prev, chosen_dirs) = parent[cur].take().ok_or_else(|| {
             PlanError::InvalidInput(String::from("internal Prins Split reconstruction error"))
         })?;
         let mut sortie_items = Vec::with_capacity(cur - prev);
@@ -1512,7 +1494,7 @@ fn solve_exact_prins_split(
                 None
             } else {
                 let d_prev = chosen_dirs[offset - 1];
-                turns[u - 1][Task::dir_idx(d_prev)][Task::dir_idx(dir)].clone()
+                turns[u - 1][Task::dir_idx(d_prev)][Task::dir_idx(dir)].take()
             };
             sortie_items.push((order[u], dir, turn));
         }
@@ -1525,20 +1507,19 @@ fn solve_exact_prins_split(
 
 /// Baseline strategy: sequential row-by-row adjacent traversal with alternating directions,
 /// forced fishtail turns when `row_gap < 2 * R_min`, and greedy battery splitting.
-#[allow(clippy::type_complexity)]
 fn solve_naive_sequential_fishtail(
     tasks: &[Task],
-    headland_boundary: &[[f64; 2]],
+    checker: HeadlandChecker<'_>,
     usable_wh: f64,
     robot: &RobotProfile,
     cfg: &PlannerConfig,
-) -> Result<Vec<Vec<(usize, RowDirection, Option<HeadlandTurn>)>>, PlanError> {
+) -> Result<RawSorties, PlanError> {
     let m = tasks.len();
-    let mut sorties: Vec<Vec<(usize, RowDirection, Option<HeadlandTurn>)>> = Vec::new();
+    let mut sorties: RawSorties = Vec::new();
     let mut i = 0;
 
     while i < m {
-        let d0 = if i % 2 == 0 {
+        let d0 = if (i & 1) == 0 {
             RowDirection::Forward
         } else {
             RowDirection::Reverse
@@ -1585,12 +1566,12 @@ fn solve_naive_sequential_fishtail(
             );
             let force_fishtail = robot.min_turn_radius_m > 0.0
                 && gap < 2.0 * (robot.min_turn_radius_m as f64) - 1e-6;
-            let turn = match plan_headland_turn(
+            let turn = match plan_headland_turn_checked(
                 t_prev.exit_pose(prev_dir),
                 t_prev.exit_z(prev_dir),
                 t_next.entry_pose(next_dir),
                 t_next.entry_z(next_dir),
-                headland_boundary,
+                checker,
                 robot,
                 cfg,
                 force_fishtail,
@@ -1887,14 +1868,15 @@ pub fn plan_mission(
     robot.validate()?;
     validate_config(cfg)?;
     validate_headland_polygon(headland_boundary)?;
-    validate_rows(rows, headland_boundary, dock_xyz_m)?;
+    let checker = HeadlandChecker::new(headland_boundary);
+    validate_rows(rows, checker, dock_xyz_m)?;
 
     let field_bbox = compute_field_bbox(rows);
     let usable_wh = robot.usable_battery_wh() as f64;
     let mut warnings: Vec<PlanWarning> = Vec::new();
-    let mut tasks: Vec<Task> = Vec::new();
+    let mut tasks: Vec<Task> = Vec::with_capacity(rows.len());
 
-    // Build traversal tasks, optionally splitting oversized rows at provided CrossAisles.
+    // Build traversal tasks, reusing `probe` directly whenever the row fits without splitting.
     for row in rows {
         let base_wps = prepare_waypoints(&row.waypoints, cfg.dem.as_ref(), cfg.sample_z_from_dem);
         let probe = build_task_from_waypoints(
@@ -1902,7 +1884,7 @@ pub fn plan_mission(
             1,
             base_wps.clone(),
             field_bbox,
-            headland_boundary,
+            checker,
             dock_xyz_m,
             robot,
             cfg,
@@ -1911,13 +1893,24 @@ pub fn plan_mission(
         let req_rev = probe.dock_to_entry[1].wh + probe.rev_wh + probe.exit_to_dock[1].wh;
         let min_req = req_fwd.min(req_rev);
 
-        let sub_polylines: Vec<Vec<[f64; 3]>> = if min_req <= usable_wh + 1e-6 {
-            vec![base_wps]
+        if min_req <= usable_wh + 1e-6 {
+            if row.passes_required == 2 {
+                let mut second = probe.clone();
+                second.pass_index = 2;
+                tasks.push(probe);
+                tasks.push(second);
+            } else {
+                tasks.push(probe);
+            }
         } else {
             let mut split_indices: Vec<usize> = cfg
                 .cross_aisles
                 .iter()
-                .filter(|ca| ca.row_id == row.row_id && ca.waypoint_index > 0 && ca.waypoint_index + 1 < base_wps.len())
+                .filter(|ca| {
+                    ca.row_id == row.row_id
+                        && ca.waypoint_index > 0
+                        && ca.waypoint_index + 1 < base_wps.len()
+                })
                 .map(|ca| ca.waypoint_index)
                 .collect();
             split_indices.sort_unstable();
@@ -1929,28 +1922,19 @@ pub fn plan_mission(
                     usable_wh: usable_wh as f32,
                 });
             }
-            let mut parts = Vec::new();
+            let mut part_tasks: Vec<Task> = Vec::with_capacity(split_indices.len() + 1);
             let mut start = 0usize;
             for &idx in &split_indices {
                 warnings.push(PlanWarning::RowSplitAtCrossAisle {
                     row_id: row.row_id,
                     waypoint_index: idx,
                 });
-                parts.push(base_wps[start..=idx].to_vec());
-                start = idx;
-            }
-            parts.push(base_wps[start..].to_vec());
-            parts
-        };
-
-        for pass in 1..=row.passes_required {
-            for part_wps in &sub_polylines {
                 let task = build_task_from_waypoints(
                     row.row_id,
-                    pass,
-                    part_wps.clone(),
+                    1,
+                    base_wps[start..=idx].to_vec(),
                     field_bbox,
-                    headland_boundary,
+                    checker,
                     dock_xyz_m,
                     robot,
                     cfg,
@@ -1965,50 +1949,69 @@ pub fn plan_mission(
                         usable_wh: usable_wh as f32,
                     });
                 }
-                tasks.push(task);
+                part_tasks.push(task);
+                start = idx;
+            }
+            let last_task = build_task_from_waypoints(
+                row.row_id,
+                1,
+                base_wps[start..].to_vec(),
+                field_bbox,
+                checker,
+                dock_xyz_m,
+                robot,
+                cfg,
+            )?;
+            let rf = last_task.dock_to_entry[0].wh + last_task.fwd_wh + last_task.exit_to_dock[0].wh;
+            let rr = last_task.dock_to_entry[1].wh + last_task.rev_wh + last_task.exit_to_dock[1].wh;
+            let mr = rf.min(rr);
+            if mr > usable_wh + 1e-6 {
+                return Err(PlanError::RowExceedsBattery {
+                    row_id: row.row_id,
+                    required_wh: mr as f32,
+                    usable_wh: usable_wh as f32,
+                });
+            }
+            part_tasks.push(last_task);
+
+            for pass in 1..=row.passes_required {
+                for pt in &part_tasks {
+                    let mut t = pt.clone();
+                    t.pass_index = pass;
+                    tasks.push(t);
+                }
             }
         }
     }
 
     let raw_sorties = match cfg.strategy {
         RoutingStrategy::NaiveSequentialFishtail => {
-            solve_naive_sequential_fishtail(&tasks, headland_boundary, usable_wh, robot, cfg)?
+            solve_naive_sequential_fishtail(&tasks, checker, usable_wh, robot, cfg)?
         }
         RoutingStrategy::Optimized => {
-            let candidates = build_candidate_orders(&tasks, usable_wh, robot, cfg);
-            let mut scored: Vec<(f64, Vec<usize>)> = candidates
-                .into_iter()
-                .map(|cand| {
-                    let (e, hd) = evaluate_order_prins_fast(&tasks, &cand, usable_wh, robot, cfg);
-                    (e + 1e-4 * hd, cand)
-                })
-                .collect();
-            scored.sort_by(|a, b| a.0.total_cmp(&b.0));
-
-            // Refine the top candidate with fast local search, then evaluate the best distinct
-            // candidate orders with exact materialized Prins Split DP so approximation mismatch
-            // never causes a sortie-count spill.
-            let mut finalists: Vec<Vec<usize>> = Vec::new();
-            if let Some((_, best_seed)) = scored.first() {
-                let refined =
-                    refine_order_local_search(&tasks, best_seed.clone(), usable_wh, robot, cfg);
-                finalists.push(refined);
-            }
-            for (_, cand) in scored.into_iter().take(2) {
-                if !finalists.contains(&cand) {
-                    finalists.push(cand);
+            let spatial = candidates_spatial_order(&tasks).unwrap_or_else(|| (0..tasks.len()).collect());
+            let (candidates, stride) = build_candidate_orders(&tasks, &spatial, robot);
+            let mut best_fast_score = f64::INFINITY;
+            let mut best_seed = candidates[0].clone();
+            for cand in candidates {
+                let (e, hd) = evaluate_order_prins_fast(&tasks, &cand, usable_wh, robot, cfg);
+                let sc = e + 1e-4 * hd;
+                if sc < best_fast_score {
+                    best_fast_score = sc;
+                    best_seed = cand;
                 }
             }
+            let refined = refine_order_local_search(&tasks, best_seed, usable_wh, robot, cfg);
 
             let mut best_exact: Option<(f64, RawSorties)> = None;
             let mut last_err: Option<PlanError> = None;
 
-            // Also evaluate direct sortie-aligned race-track blocks (zero cross-block bleed).
-            if let Some(spatial) = candidates_spatial_order(&tasks) {
+            // Evaluate sortie-aligned race-track blocks once when stride == 2.
+            if stride == 2 {
                 if let Some(rt_sorties) = solve_racetrack_sorties_exact(
                     &tasks,
                     &spatial,
-                    headland_boundary,
+                    checker,
                     usable_wh,
                     robot,
                     cfg,
@@ -2018,29 +2021,21 @@ pub fn plan_mission(
                 }
             }
 
-            for order in finalists {
-                match solve_exact_prins_split(
-                    &tasks,
-                    &order,
-                    headland_boundary,
-                    usable_wh,
-                    robot,
-                    cfg,
-                ) {
-                    Ok(sorties) => {
-                        let (tot_e, tot_hd) = exact_sorties_cost(&tasks, &sorties);
-                        let sc = tot_e + 1e-4 * tot_hd;
-                        let better = match &best_exact {
-                            None => true,
-                            Some((cur_sc, _)) => sc < *cur_sc,
-                        };
-                        if better {
-                            best_exact = Some((sc, sorties));
-                        }
+            // Evaluate the single best refined ordering via exact Prins Split DP.
+            match solve_exact_prins_split(&tasks, &refined, checker, usable_wh, robot, cfg) {
+                Ok(sorties) => {
+                    let (tot_e, tot_hd) = exact_sorties_cost(&tasks, &sorties);
+                    let sc = tot_e + 1e-4 * tot_hd;
+                    let better = match &best_exact {
+                        None => true,
+                        Some((cur_sc, _)) => sc < *cur_sc,
+                    };
+                    if better {
+                        best_exact = Some((sc, sorties));
                     }
-                    Err(e) => {
-                        last_err = Some(e);
-                    }
+                }
+                Err(e) => {
+                    last_err = Some(e);
                 }
             }
 
@@ -2115,6 +2110,7 @@ pub fn validate_mission(
         f64::INFINITY
     };
 
+    let checker = HeadlandChecker::new(headland_boundary);
     for sortie in &plan.sorties {
         if sortie.segments.is_empty() {
             violations.push(ValidationViolation {
@@ -2198,7 +2194,7 @@ pub fn validate_mission(
             }
 
             if seg.kind == SegmentKind::HeadlandTurn {
-                if !polyline_inside_polygon(&seg.waypoints, headland_boundary, 0.0) {
+                if !checker.polyline_inside(&seg.waypoints, 0.0) {
                     violations.push(ValidationViolation {
                         code: String::from("HEADLAND_BOUNDARY_EXIT"),
                         sortie_index: Some(sortie.sortie_index),

@@ -6,8 +6,8 @@ use libm::{acos, atan2, ceil, cos, fabs, hypot, sin, sqrt};
 
 use crate::energy::{evaluate_segment_energy, headland_scrub_energy_wh};
 use crate::geometry::{
-    angle_diff, dist_2d, heading_2d, max_polyline_curvature, polyline_inside_polygon,
-    signed_distance_to_polygon, wrap_angle, wrap_angle_2pi,
+    angle_diff, dist_2d, heading_2d, max_polyline_curvature, wrap_angle, wrap_angle_2pi,
+    HeadlandChecker,
 };
 use crate::types::{
     DemGrid, HeadlandTurn, PlanError, PlannerConfig, Pose2D, RobotProfile, SegmentHazard, TurnKind,
@@ -655,7 +655,7 @@ fn evaluate_turn_candidate(
     exit_z_m: f64,
     entry_z_m: f64,
     segs: &[MotionSegment],
-    headland_boundary: &[[f64; 2]],
+    checker: HeadlandChecker<'_>,
     effective_clearance: f64,
     robot: &RobotProfile,
     cfg: &PlannerConfig,
@@ -665,7 +665,7 @@ fn evaluate_turn_candidate(
     let (waypoints, edge_rev) =
         sample_motion_segments(start, exit_z_m, entry_z_m, segs, r, step_m, cfg.dem.as_ref());
 
-    if !polyline_inside_polygon(&waypoints, headland_boundary, effective_clearance) {
+    if !checker.polyline_inside(&waypoints, effective_clearance) {
         return Err(SegmentHazard::SlopeExceeded {
             long_slope_pct: f32::NAN,
             max_long_slope_pct: robot.max_long_slope_pct,
@@ -689,12 +689,11 @@ fn evaluate_turn_candidate(
         let cross_pct = if let Some(grid) = cfg.dem.as_ref() {
             let dx = p1[0] - p0[0];
             let dy = p1[1] - p0[1];
-            if hypot(dx, dy) > 1e-9 {
-                let heading = atan2(dy, dx);
-                let mx = 0.5 * (p0[0] + p1[0]);
-                let my = 0.5 * (p0[1] + p1[1]);
-                let (_, cross) = grid.sample_slopes(mx, my, heading);
-                cross as f32
+            let horiz = sqrt(dx * dx + dy * dy);
+            if horiz > 1e-9 {
+                let (dz_dx, dz_dy) =
+                    grid.sample_gradient(0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1]));
+                (100.0 * (dz_dx * (-dy / horiz) + dz_dy * (dx / horiz))) as f32
             } else {
                 0.0
             }
@@ -777,9 +776,32 @@ pub fn plan_headland_turn(
 ) -> Result<HeadlandTurn, PlanError> {
     robot.validate()?;
     crate::geometry::validate_headland_polygon(headland_boundary)?;
+    let checker = HeadlandChecker::new(headland_boundary);
+    plan_headland_turn_checked(
+        exit_pose,
+        exit_z_m,
+        entry_pose,
+        entry_z_m,
+        checker,
+        robot,
+        cfg,
+        force_fishtail,
+    )
+}
 
-    let d_exit = signed_distance_to_polygon([exit_pose.x_m, exit_pose.y_m], headland_boundary);
-    let d_entry = signed_distance_to_polygon([entry_pose.x_m, entry_pose.y_m], headland_boundary);
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_headland_turn_checked(
+    exit_pose: Pose2D,
+    exit_z_m: f64,
+    entry_pose: Pose2D,
+    entry_z_m: f64,
+    checker: HeadlandChecker<'_>,
+    robot: &RobotProfile,
+    cfg: &PlannerConfig,
+    force_fishtail: bool,
+) -> Result<HeadlandTurn, PlanError> {
+    let d_exit = checker.signed_distance([exit_pose.x_m, exit_pose.y_m]);
+    let d_entry = checker.signed_distance([entry_pose.x_m, entry_pose.y_m]);
     if d_exit < -1e-6 || d_entry < -1e-6 {
         return Err(PlanError::InfeasibleHeadlandTurn {
             from_row_id: 0,
@@ -799,7 +821,7 @@ pub fn plan_headland_turn(
             exit_z_m,
             entry_pose,
             entry_z_m,
-            headland_boundary,
+            checker,
             req_clearance,
             robot,
             cfg,
@@ -850,7 +872,7 @@ pub fn plan_headland_turn(
                     exit_z_m,
                     entry_z_m,
                     segs,
-                    headland_boundary,
+                    checker,
                     clearance,
                     robot,
                     cfg,
@@ -937,7 +959,7 @@ fn plan_skid_steer_turn(
     exit_z_m: f64,
     entry_pose: Pose2D,
     entry_z_m: f64,
-    headland_boundary: &[[f64; 2]],
+    checker: HeadlandChecker<'_>,
     effective_clearance: f64,
     robot: &RobotProfile,
     cfg: &PlannerConfig,
@@ -967,8 +989,8 @@ fn plan_skid_steer_turn(
         waypoints.push([x, y, z]);
     }
 
-    if !polyline_inside_polygon(&waypoints, headland_boundary, effective_clearance)
-        && !polyline_inside_polygon(&waypoints, headland_boundary, 0.0)
+    if !checker.polyline_inside(&waypoints, effective_clearance)
+        && !checker.polyline_inside(&waypoints, 0.0)
     {
         return Err(PlanError::InfeasibleHeadlandTurn {
             from_row_id: 0,
@@ -1055,7 +1077,7 @@ pub(crate) fn plan_headland_transit(
     p_from: [f64; 3],
     p_to: [f64; 3],
     field_bbox: [f64; 4], // [min_x, max_x, min_y, max_y] of crop rows
-    headland_boundary: &[[f64; 2]],
+    checker: HeadlandChecker<'_>,
     robot: &RobotProfile,
     cfg: &PlannerConfig,
 ) -> Result<TransitEval, PlanError> {
@@ -1091,7 +1113,7 @@ pub(crate) fn plan_headland_transit(
         candidates.push(vec![[p_from[0], p_from[1]], [p_to[0], p_to[1]]]);
     }
 
-    let step_m = (cfg.arc_sample_step_m as f64 * 8.0).clamp(2.0, 6.0);
+    let step_m = (cfg.arc_sample_step_m as f64 * 12.0).clamp(4.0, 8.0);
     let mut best: Option<TransitEval> = None;
     let mut saw_hazard: Option<SegmentHazard> = None;
 
@@ -1100,10 +1122,11 @@ pub(crate) fn plan_headland_transit(
         if crosses_field && cand_idx == 2 && best.is_some() {
             break;
         }
-        let sampled = sample_corner_path(corner_pts, p_from[2], p_to[2], step_m, cfg.dem.as_ref());
-        if !polyline_inside_polygon(&sampled, headland_boundary, 0.0) {
+        // Checking straight corner segments is mathematically equivalent to checking all sub-samples.
+        if !checker.corners_inside(corner_pts, 0.0) {
             continue;
         }
+        let sampled = sample_corner_path(corner_pts, p_from[2], p_to[2], step_m, cfg.dem.as_ref());
         match crate::energy::evaluate_polyline(
             &sampled,
             robot.headland_speed_m_s,

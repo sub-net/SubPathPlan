@@ -1,8 +1,133 @@
 use alloc::string::String;
 use core::f64::consts::{PI, TAU};
-use libm::{atan2, fabs, hypot};
+use libm::{atan2, fabs, sqrt};
 
 use crate::types::PlanError;
+
+/// Cached fast-path representation for a validated headland polygon.
+///
+/// When the headland is an axis-aligned rectangle, containment with clearance reduces to
+/// four floating-point comparisons per vertex; arbitrary simple polygons use the exact
+/// general segment-distance check.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HeadlandChecker<'a> {
+    poly: &'a [[f64; 2]],
+    axis_rect: Option<[f64; 4]>, // [min_x, max_x, min_y, max_y]
+}
+
+impl<'a> HeadlandChecker<'a> {
+    pub(crate) fn new(poly: &'a [[f64; 2]]) -> Self {
+        let ring = normalized_polygon_ring(poly);
+        let axis_rect = detect_axis_aligned_rect(ring);
+        Self { poly, axis_rect }
+    }
+
+    #[inline]
+    pub(crate) fn signed_distance(&self, p: [f64; 2]) -> f64 {
+        if let Some([min_x, max_x, min_y, max_y]) = self.axis_rect {
+            let dx_lo = p[0] - min_x;
+            let dx_hi = max_x - p[0];
+            let dy_lo = p[1] - min_y;
+            let dy_hi = max_y - p[1];
+            let d_in = dx_lo.min(dx_hi).min(dy_lo).min(dy_hi);
+            if d_in >= 0.0 {
+                return d_in;
+            }
+            let ox = if p[0] < min_x {
+                min_x - p[0]
+            } else if p[0] > max_x {
+                p[0] - max_x
+            } else {
+                0.0
+            };
+            let oy = if p[1] < min_y {
+                min_y - p[1]
+            } else if p[1] > max_y {
+                p[1] - max_y
+            } else {
+                0.0
+            };
+            return -sqrt(ox * ox + oy * oy);
+        }
+        signed_distance_to_polygon(p, self.poly)
+    }
+
+    #[inline]
+    pub(crate) fn polyline_inside(&self, waypoints: &[[f64; 3]], min_clearance: f64) -> bool {
+        if waypoints.is_empty() {
+            return false;
+        }
+        if let Some([min_x, max_x, min_y, max_y]) = self.axis_rect {
+            let c = min_clearance - 1e-6;
+            let x0 = min_x + c;
+            let x1 = max_x - c;
+            let y0 = min_y + c;
+            let y1 = max_y - c;
+            return waypoints
+                .iter()
+                .all(|p| p[0] >= x0 && p[0] <= x1 && p[1] >= y0 && p[1] <= y1);
+        }
+        polyline_inside_polygon(waypoints, self.poly, min_clearance)
+    }
+
+    #[inline]
+    pub(crate) fn corners_inside(&self, corners: &[[f64; 2]], min_clearance: f64) -> bool {
+        if corners.is_empty() {
+            return false;
+        }
+        if let Some([min_x, max_x, min_y, max_y]) = self.axis_rect {
+            let c = min_clearance - 1e-6;
+            let x0 = min_x + c;
+            let x1 = max_x - c;
+            let y0 = min_y + c;
+            let y1 = max_y - c;
+            return corners
+                .iter()
+                .all(|p| p[0] >= x0 && p[0] <= x1 && p[1] >= y0 && p[1] <= y1);
+        }
+        if corners.len() == 1 {
+            return signed_distance_to_polygon(corners[0], self.poly) >= min_clearance - 1e-6;
+        }
+        for win in corners.windows(2) {
+            if !segment_inside_polygon(win[0], win[1], self.poly, min_clearance) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn detect_axis_aligned_rect(ring: &[[f64; 2]]) -> Option<[f64; 4]> {
+    if ring.len() != 4 {
+        return None;
+    }
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for &p in ring {
+        min_x = min_x.min(p[0]);
+        max_x = max_x.max(p[0]);
+        min_y = min_y.min(p[1]);
+        max_y = max_y.max(p[1]);
+    }
+    for i in 0..4 {
+        let a = ring[i];
+        let b = ring[(i + 1) % 4];
+        let dx = fabs(b[0] - a[0]);
+        let dy = fabs(b[1] - a[1]);
+        if !((dx <= 1e-9 && dy > 1e-6) || (dy <= 1e-9 && dx > 1e-6)) {
+            return None;
+        }
+    }
+    let area = fabs(polygon_signed_area(ring));
+    let expected = (max_x - min_x) * (max_y - min_y);
+    if fabs(area - expected) <= 1e-4 * expected.max(1.0) {
+        Some([min_x, max_x, min_y, max_y])
+    } else {
+        None
+    }
+}
 
 /// Wraps an angle in radians to `(-pi, pi]`.
 #[inline]
@@ -44,14 +169,18 @@ pub(crate) fn heading_2d(p0: [f64; 2], p1: [f64; 2]) -> f64 {
 /// 2D Euclidean distance in meters.
 #[inline]
 pub(crate) fn dist_2d(a: [f64; 2], b: [f64; 2]) -> f64 {
-    hypot(b[0] - a[0], b[1] - a[1])
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    sqrt(dx * dx + dy * dy)
 }
 
 /// 3D Euclidean distance in meters.
 #[inline]
 pub(crate) fn dist_3d(a: [f64; 3], b: [f64; 3]) -> f64 {
-    let horiz = hypot(b[0] - a[0], b[1] - a[1]);
-    hypot(horiz, b[2] - a[2])
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let dz = b[2] - a[2];
+    sqrt(dx * dx + dy * dy + dz * dz)
 }
 
 /// Returns the effective vertex slice of a polygon (stripping a duplicate closing vertex if present).
@@ -296,8 +425,8 @@ pub(crate) fn max_polyline_curvature(waypoints: &[[f64; 3]], allow_cusps: bool) 
         let p2 = [waypoints[i + 1][0], waypoints[i + 1][1]];
         let v1 = [p1[0] - p0[0], p1[1] - p0[1]];
         let v2 = [p2[0] - p1[0], p2[1] - p1[1]];
-        let l1 = hypot(v1[0], v1[1]);
-        let l2 = hypot(v2[0], v2[1]);
+        let l1 = sqrt(v1[0] * v1[0] + v1[1] * v1[1]);
+        let l2 = sqrt(v2[0] * v2[0] + v2[1] * v2[1]);
         if l1 <= 1e-6 || l2 <= 1e-6 {
             continue;
         }
@@ -306,7 +435,7 @@ pub(crate) fn max_polyline_curvature(waypoints: &[[f64; 3]], allow_cusps: bool) 
             continue;
         }
         let sum = [v1[0] + v2[0], v1[1] + v2[1]];
-        let lsum = hypot(sum[0], sum[1]);
+        let lsum = sqrt(sum[0] * sum[0] + sum[1] * sum[1]);
         if lsum <= 1e-9 {
             continue;
         }
