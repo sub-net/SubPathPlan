@@ -1,5 +1,4 @@
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::f64::consts::{PI, TAU};
 use libm::{acos, atan2, ceil, cos, fabs, hypot, sin, sqrt};
@@ -99,7 +98,8 @@ fn candidate_matches_goal(start: Pose2D, goal: Pose2D, segs: &[MotionSegment], r
     pos_err <= 1e-3 && ang_err <= 1e-3
 }
 
-/// Samples a sequence of motion segments into 3D waypoints and per-edge reverse flags.
+/// Samples a sequence of motion segments into 3D waypoints and per-edge reverse flags
+/// in a single pass with minimal allocations.
 ///
 /// Uses a tight initial/final micro-step on boundary arcs so even the first and last discrete chords
 /// match the exact analytical entry/exit tangents within `< 0.005 rad`.
@@ -113,34 +113,48 @@ fn sample_motion_segments(
     dem: Option<&DemGrid>,
 ) -> (Vec<[f64; 3]>, Vec<bool>) {
     let total_len: f64 = segs.iter().map(|s| s.length_m).sum();
-    let mut pts_2d: Vec<[f64; 2]> = Vec::new();
-    let mut cum_s: Vec<f64> = Vec::new();
-    let mut edge_rev: Vec<bool> = Vec::new();
+    let est_pts = ((total_len / step_m.max(0.25)) as usize) + 8;
+    // Temporarily store cumulative arc length `s` in `wp[2]`, then fill `z` in-place.
+    let mut waypoints: Vec<[f64; 3]> = Vec::with_capacity(est_pts);
+    let mut edge_rev: Vec<bool> = Vec::with_capacity(est_pts);
 
-    pts_2d.push([start.x_m, start.y_m]);
-    cum_s.push(0.0);
+    waypoints.push([start.x_m, start.y_m, 0.0]);
+
+    let mut first_active: Option<usize> = None;
+    let mut last_active: Option<usize> = None;
+    for (i, s) in segs.iter().enumerate() {
+        if s.length_m > 1e-7 {
+            if first_active.is_none() {
+                first_active = Some(i);
+            }
+            last_active = Some(i);
+        }
+    }
 
     let mut cur_pose = start;
     let mut s_acc = 0.0;
-    let active_indices: Vec<usize> = segs
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| s.length_m > 1e-7)
-        .map(|(i, _)| i)
-        .collect();
-    let first_active = active_indices.first().copied();
-    let last_active = active_indices.last().copied();
+
+    let mut push_sample = |pose: Pose2D, seg: MotionSegment, s: f64, s_total: f64| {
+        let p = advance_pose(pose, seg, s, r);
+        let last = *waypoints.last().unwrap();
+        let dx = p.x_m - last[0];
+        let dy = p.y_m - last[1];
+        if dx * dx + dy * dy > 1e-14 {
+            waypoints.push([p.x_m, p.y_m, s_total]);
+            edge_rev.push(seg.reverse);
+        }
+    };
 
     for (seg_idx, &seg) in segs.iter().enumerate() {
         if seg.length_m <= 1e-7 {
             continue;
         }
-        let max_step = match seg.kind {
-            MotionKind::Straight => step_m.clamp(0.1, 2.0),
-            MotionKind::LeftArc | MotionKind::RightArc => step_m.clamp(0.1, 1.0).min(0.15 * r),
-        };
-        let mut s_values: Vec<f64> = Vec::new();
         let is_curve = !matches!(seg.kind, MotionKind::Straight);
+        let max_step = if is_curve {
+            step_m.clamp(0.15, 1.0).min(0.30 * r)
+        } else {
+            step_m.clamp(0.25, 2.5)
+        };
         let micro_s = if is_curve {
             (0.008 * r).min(0.25 * seg.length_m).max(1e-4)
         } else {
@@ -150,7 +164,7 @@ fn sample_motion_segments(
         let need_end_micro = is_curve && Some(seg_idx) == last_active && micro_s < seg.length_m;
 
         let interior_start = if need_start_micro {
-            s_values.push(micro_s);
+            push_sample(cur_pose, seg, micro_s, s_acc + micro_s);
             micro_s
         } else {
             0.0
@@ -161,48 +175,37 @@ fn sample_motion_segments(
             seg.length_m
         };
         let span = interior_end - interior_start;
+        let mut last_s = interior_start;
         if span > 1e-7 {
             let n = (ceil(span / max_step) as usize).max(1);
             for k in 1..=n {
                 let s = interior_start + span * (k as f64) / (n as f64);
-                s_values.push(s);
+                push_sample(cur_pose, seg, s, s_acc + s);
+                last_s = s;
             }
         }
-        if need_end_micro && (s_values.last().copied().unwrap_or(0.0) < seg.length_m - 1e-7) {
-            s_values.push(seg.length_m);
-        }
-        if s_values.is_empty() {
-            s_values.push(seg.length_m);
-        }
-
-        for s in s_values {
-            let p = advance_pose(cur_pose, seg, s, r);
-            if dist_2d(*pts_2d.last().unwrap(), [p.x_m, p.y_m]) > 1e-7 {
-                pts_2d.push([p.x_m, p.y_m]);
-                cum_s.push(s_acc + s);
-                edge_rev.push(seg.reverse);
-            }
+        if last_s < seg.length_m - 1e-7 {
+            push_sample(cur_pose, seg, seg.length_m, s_acc + seg.length_m);
         }
         cur_pose = advance_pose(cur_pose, seg, seg.length_m, r);
         s_acc += seg.length_m;
     }
 
-    let n = pts_2d.len();
-    let mut waypoints = Vec::with_capacity(n);
-    for i in 0..n {
-        let z = if i == 0 {
+    let n = waypoints.len();
+    for (i, wp) in waypoints.iter_mut().enumerate() {
+        let s_here = wp[2];
+        wp[2] = if i == 0 {
             exit_z_m
         } else if i + 1 == n {
             entry_z_m
         } else if let Some(grid) = dem {
-            grid.sample_elevation(pts_2d[i][0], pts_2d[i][1])
+            grid.sample_elevation(wp[0], wp[1])
         } else if total_len > 1e-9 {
-            let frac = (cum_s[i] / total_len).clamp(0.0, 1.0);
+            let frac = (s_here / total_len).clamp(0.0, 1.0);
             exit_z_m + frac * (entry_z_m - exit_z_m)
         } else {
             exit_z_m
         };
-        waypoints.push([pts_2d[i][0], pts_2d[i][1], z]);
     }
     (waypoints, edge_rev)
 }
@@ -850,12 +853,32 @@ pub(crate) fn plan_headland_turn_checked(
         groups.push(generate_fishtail_k_turns(exit_pose, entry_pose, r));
     }
 
-    for group in groups {
+    for mut group in groups {
         if group.is_empty() {
             continue;
         }
+        // Sort candidates shortest-first so the optimal maneuver is evaluated first and
+        // wrap-around candidates can be pruned immediately without sampling.
+        group.sort_by(|a, b| {
+            let la = a.1[0].length_m + a.1[1].length_m + a.1[2].length_m;
+            let lb = b.1[0].length_m + b.1[1].length_m + b.1[2].length_m;
+            la.total_cmp(&lb)
+        });
         for clearance in [req_clearance, 0.0_f64] {
             for &(kind, ref segs) in &group {
+                let cand_len = segs[0].length_m + segs[1].length_m + segs[2].length_m;
+                if let Some(ref cur_best) = best_forward {
+                    if !force_fishtail && cand_len > (cur_best.distance_m as f64) * 1.25 + 0.5 {
+                        break;
+                    }
+                }
+                if force_fishtail {
+                    if let Some(ref cur_best) = best_reverse {
+                        if cand_len > (cur_best.distance_m as f64) * 1.25 + 0.5 {
+                            break;
+                        }
+                    }
+                }
                 let total_ang: f64 = segs
                     .iter()
                     .map(|s| match s.kind {
@@ -1062,106 +1085,212 @@ fn plan_skid_steer_turn(
     })
 }
 
-pub(crate) struct TransitEval {
-    pub(crate) waypoints: Vec<[f64; 3]>,
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TransitCost {
     pub(crate) dist: f64,
     pub(crate) dur: f64,
     pub(crate) wh: f64,
     pub(crate) max_long: f64,
     pub(crate) max_cross: f64,
+    /// `0` = direct, `1` = west corridor, `2` = east corridor.
+    pub(crate) corridor_kind: u8,
 }
 
-/// Evaluates a headland transit corridor between `p_from` and `p_to`, routing along outer
-/// headland corridors around the field bounding box when endpoints lie on opposite ends of the field.
-pub(crate) fn plan_headland_transit(
+#[inline]
+fn build_transit_corners(
     p_from: [f64; 3],
     p_to: [f64; 3],
-    field_bbox: [f64; 4], // [min_x, max_x, min_y, max_y] of crop rows
+    field_bbox: [f64; 4],
+    margin: f64,
+    corridor_kind: u8,
+) -> ([[f64; 2]; 4], usize) {
+    match corridor_kind {
+        1 => {
+            let west_x = field_bbox[0] - margin;
+            (
+                [
+                    [p_from[0], p_from[1]],
+                    [west_x, p_from[1]],
+                    [west_x, p_to[1]],
+                    [p_to[0], p_to[1]],
+                ],
+                4,
+            )
+        }
+        2 => {
+            let east_x = field_bbox[1] + margin;
+            (
+                [
+                    [p_from[0], p_from[1]],
+                    [east_x, p_from[1]],
+                    [east_x, p_to[1]],
+                    [p_to[0], p_to[1]],
+                ],
+                4,
+            )
+        }
+        _ => ([[p_from[0], p_from[1]], [p_to[0], p_to[1]], [0.0, 0.0], [0.0, 0.0]], 2),
+    }
+}
+
+/// Evaluates scalar transit cost along straight corner segments without heap allocations.
+fn eval_corner_path_scalar(
+    corners: &[[f64; 2]],
+    z_start: f64,
+    z_end: f64,
+    step_m: f64,
+    robot: &RobotProfile,
+    cfg: &PlannerConfig,
+) -> Result<(f64, f64, f64, f64, f64), SegmentHazard> {
+    let mut total_horiz = 0.0;
+    for win in corners.windows(2) {
+        total_horiz += dist_2d(win[0], win[1]);
+    }
+
+    let dem = cfg.dem.as_ref();
+    let mut total_dist = 0.0;
+    let mut total_dur = 0.0;
+    let mut total_wh = 0.0;
+    let mut max_long = 0.0_f64;
+    let mut max_cross = 0.0_f64;
+
+    let mut prev_pt = [corners[0][0], corners[0][1], z_start];
+    let mut s_acc = 0.0;
+    let last_leg_idx = corners.len().saturating_sub(2);
+
+    for (leg_idx, win) in corners.windows(2).enumerate() {
+        let a = win[0];
+        let b = win[1];
+        let d = dist_2d(a, b);
+        if d <= 1e-9 {
+            continue;
+        }
+        let n = if dem.is_some() {
+            (ceil(d / step_m) as usize).max(1)
+        } else {
+            1
+        };
+        let ux = (b[0] - a[0]) / d;
+        let uy = (b[1] - a[1]) / d;
+        for k in 1..=n {
+            let t = (k as f64) / (n as f64);
+            let x = a[0] + t * (b[0] - a[0]);
+            let y = a[1] + t * (b[1] - a[1]);
+            let is_final = leg_idx == last_leg_idx && k == n;
+            let z = if is_final {
+                z_end
+            } else if let Some(grid) = dem {
+                grid.sample_elevation(x, y)
+            } else if total_horiz > 1e-9 {
+                z_start + ((s_acc + t * d) / total_horiz) * (z_end - z_start)
+            } else {
+                z_start
+            };
+            let cur_pt = [x, y, z];
+            let cross_pct = if let Some(grid) = dem {
+                let (dz_dx, dz_dy) =
+                    grid.sample_gradient(0.5 * (prev_pt[0] + x), 0.5 * (prev_pt[1] + y));
+                (100.0 * (dz_dx * (-uy) + dz_dy * ux)) as f32
+            } else {
+                0.0
+            };
+            let se =
+                evaluate_segment_energy(prev_pt, cur_pt, robot.headland_speed_m_s, cross_pct, robot)?;
+            total_dist += se.distance_m;
+            total_dur += se.duration_s;
+            total_wh += se.energy_wh;
+            max_long = max_long.max(fabs(se.long_slope_pct));
+            max_cross = max_cross.max(fabs(se.cross_slope_pct));
+            prev_pt = cur_pt;
+        }
+        s_acc += d;
+    }
+
+    let mut bend_ang = 0.0;
+    for w in corners.windows(3) {
+        if dist_2d(w[0], w[1]) > 1e-6 && dist_2d(w[1], w[2]) > 1e-6 {
+            let h1 = heading_2d(w[0], w[1]);
+            let h2 = heading_2d(w[1], w[2]);
+            bend_ang += fabs(angle_diff(h2, h1));
+        }
+    }
+    total_wh += headland_scrub_energy_wh(bend_ang, max_long.max(max_cross), cfg);
+    Ok((total_dist, total_dur, total_wh, max_long, max_cross))
+}
+
+/// Evaluates headland transit scalar cost without allocating sampled waypoints.
+pub(crate) fn eval_headland_transit_cost(
+    p_from: [f64; 3],
+    p_to: [f64; 3],
+    field_bbox: [f64; 4],
     checker: HeadlandChecker<'_>,
     robot: &RobotProfile,
     cfg: &PlannerConfig,
-) -> Result<TransitEval, PlanError> {
+) -> Result<TransitCost, PlanError> {
     let [min_x, max_x, min_y, max_y] = field_bbox;
     let margin = (robot.min_turn_radius_m as f64).max(1.5);
-
-    let mut candidates: Vec<Vec<[f64; 2]>> = Vec::new();
-
-    // Check if the straight line crosses through the interior of the row block.
     let mid_y = 0.5 * (min_y + max_y);
     let crosses_field = (p_from[1] < mid_y && p_to[1] > mid_y)
         || (p_from[1] > mid_y && p_to[1] < mid_y);
 
-    if !crosses_field {
-        candidates.push(vec![[p_from[0], p_from[1]], [p_to[0], p_to[1]]]);
+    // Order candidate corridors shortest-first to skip obviously longer opposite-side corridors.
+    let (cand_kinds, cand_count): ([u8; 3], usize) = if !crosses_field {
+        ([0, 0, 0], 1)
     } else {
-        // Route around the West or East headland corridor outside the row block.
         let west_x = min_x - margin;
         let east_x = max_x + margin;
-        candidates.push(vec![
-            [p_from[0], p_from[1]],
-            [west_x, p_from[1]],
-            [west_x, p_to[1]],
-            [p_to[0], p_to[1]],
-        ]);
-        candidates.push(vec![
-            [p_from[0], p_from[1]],
-            [east_x, p_from[1]],
-            [east_x, p_to[1]],
-            [p_to[0], p_to[1]],
-        ]);
-        // Fallback direct path only if perimeter corridors are outside tight headland polygons.
-        candidates.push(vec![[p_from[0], p_from[1]], [p_to[0], p_to[1]]]);
-    }
+        let west_lat = fabs(p_from[0] - west_x) + fabs(p_to[0] - west_x);
+        let east_lat = fabs(p_from[0] - east_x) + fabs(p_to[0] - east_x);
+        if west_lat <= east_lat {
+            ([1, 2, 0], 3)
+        } else {
+            ([2, 1, 0], 3)
+        }
+    };
 
-    let step_m = (cfg.arc_sample_step_m as f64 * 12.0).clamp(4.0, 8.0);
-    let mut best: Option<TransitEval> = None;
+    let step_m = (cfg.arc_sample_step_m as f64 * 16.0).clamp(4.0, 12.0);
+    let mut best: Option<TransitCost> = None;
     let mut saw_hazard: Option<SegmentHazard> = None;
 
-    for (cand_idx, corner_pts) in candidates.iter().enumerate() {
-        // If we already found a non-crossing corridor, don't consider the fallback direct crossing.
-        if crosses_field && cand_idx == 2 && best.is_some() {
+    for (idx, &kind) in cand_kinds[..cand_count].iter().enumerate() {
+        if crosses_field && kind == 0 && best.is_some() {
             break;
         }
-        // Checking straight corner segments is mathematically equivalent to checking all sub-samples.
-        if !checker.corners_inside(corner_pts, 0.0) {
+        // If the first (shorter) perimeter corridor already succeeded and is much shorter than
+        // the opposite side (> 40 m shorter), skip evaluating the far side.
+        if crosses_field && idx == 1 && best.is_some() {
+            let west_x = min_x - margin;
+            let east_x = max_x + margin;
+            let west_lat = fabs(p_from[0] - west_x) + fabs(p_to[0] - west_x);
+            let east_lat = fabs(p_from[0] - east_x) + fabs(p_to[0] - east_x);
+            if fabs(west_lat - east_lat) > 40.0 {
+                break;
+            }
+        }
+        let (buf, len) = build_transit_corners(p_from, p_to, field_bbox, margin, kind);
+        let corners = &buf[..len];
+        if !checker.corners_inside(corners, 0.0) {
             continue;
         }
-        let sampled = sample_corner_path(corner_pts, p_from[2], p_to[2], step_m, cfg.dem.as_ref());
-        match crate::energy::evaluate_polyline(
-            &sampled,
-            robot.headland_speed_m_s,
-            cfg.dem.as_ref(),
-            robot,
-        ) {
-            Ok(ev) => {
-                // Add small corner turn scrub at intermediate corridor bends.
-                let mut bend_ang = 0.0;
-                for w in corner_pts.windows(3) {
-                    if dist_2d(w[0], w[1]) > 1e-6 && dist_2d(w[1], w[2]) > 1e-6 {
-                        let h1 = heading_2d(w[0], w[1]);
-                        let h2 = heading_2d(w[1], w[2]);
-                        bend_ang += fabs(angle_diff(h2, h1));
-                    }
-                }
-                let total_wh =
-                    ev.wh + headland_scrub_energy_wh(bend_ang, ev.max_long.max(ev.max_cross), cfg);
-                let replace = match &best {
+        match eval_corner_path_scalar(corners, p_from[2], p_to[2], step_m, robot, cfg) {
+            Ok((dist, dur, wh, max_long, max_cross)) => {
+                let replace = match best {
                     None => true,
-                    Some(cur) => total_wh < cur.wh,
+                    Some(cur) => wh < cur.wh,
                 };
                 if replace {
-                    best = Some(TransitEval {
-                        waypoints: sampled,
-                        dist: ev.dist,
-                        dur: ev.dur,
-                        wh: total_wh,
-                        max_long: ev.max_long,
-                        max_cross: ev.max_cross,
+                    best = Some(TransitCost {
+                        dist,
+                        dur,
+                        wh,
+                        max_long,
+                        max_cross,
+                        corridor_kind: kind,
                     });
                 }
             }
-            Err((_, hazard)) => {
-                saw_hazard = Some(hazard);
+            Err(h) => {
+                saw_hazard = Some(h);
             }
         }
     }
@@ -1183,6 +1312,22 @@ pub(crate) fn plan_headland_transit(
             }
         }
     }
+}
+
+/// Materializes 3D waypoints for a previously selected headland transit corridor (called only
+/// for emitted sortie dock transits).
+pub(crate) fn materialize_headland_transit(
+    p_from: [f64; 3],
+    p_to: [f64; 3],
+    field_bbox: [f64; 4],
+    corridor_kind: u8,
+    robot: &RobotProfile,
+    cfg: &PlannerConfig,
+) -> Vec<[f64; 3]> {
+    let margin = (robot.min_turn_radius_m as f64).max(1.5);
+    let (buf, len) = build_transit_corners(p_from, p_to, field_bbox, margin, corridor_kind);
+    let step_m = (cfg.arc_sample_step_m as f64 * 16.0).clamp(4.0, 12.0);
+    sample_corner_path(&buf[..len], p_from[2], p_to[2], step_m, cfg.dem.as_ref())
 }
 
 fn sample_corner_path(
