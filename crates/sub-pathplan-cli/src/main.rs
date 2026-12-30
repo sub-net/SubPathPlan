@@ -39,7 +39,7 @@ Global options:
 const HELP_PLAN: &str = "\
 Usage:
   sub-pathplan plan [INPUT.json] [--input <FILE>] [--preset <NAME>] [--synthetic]
-                    [--strategy <optimized|naive>] [--emit-input]
+                    [--strategy <optimized|naive>] [--fast] [--emit-input]
                     [--output <FILE>] [--compact]
 
 Options:
@@ -47,6 +47,7 @@ Options:
   --preset <NAME>        Built-in synthetic field preset (synthetic-12ha, small-ramp)
   --synthetic            Shorthand for --preset synthetic-12ha
   --strategy <NAME>      Override routing strategy (optimized, naive)
+  --fast                 Apply fast-preview preset (coarser sampling, sub-ms previews)
   --emit-input           Emit resolved MissionInput JSON instead of planning
   -o, --output <FILE>    Write output to FILE instead of stdout
   --compact              Emit compact single-line JSON
@@ -93,7 +94,7 @@ Options:
 const HELP_EXPORT_GEOJSON: &str = "\
 Usage:
   sub-pathplan export-geojson [FILE.json] [--input <FILE>] [--preset <NAME>] [--synthetic]
-                              [--plan <FILE>] [--strategy <optimized|naive>]
+                              [--plan <FILE>] [--strategy <optimized|naive>] [--fast]
                               [--output <FILE>] [--compact]
 
 Options:
@@ -102,17 +103,19 @@ Options:
   --synthetic            Shorthand for --preset synthetic-12ha
   -p, --plan <FILE>      MissionPlan JSON file (when omitted, plans from input/preset)
   --strategy <NAME>      Override routing strategy when planning (optimized, naive)
+  --fast                 Apply fast-preview preset when planning
   -o, --output <FILE>    Write GeoJSON FeatureCollection to FILE instead of stdout
   --compact              Emit compact single-line JSON
 ";
 
 const HELP_BENCH: &str = "\
 Usage:
-  sub-pathplan bench [--warmup <N>] [--rounds <N>] [--check-gates]
+  sub-pathplan bench [--fast] [--warmup <N>] [--rounds <N>] [--check-gates]
                      [--max-latency-ms <MS>] [--format <text|json>]
                      [--output <FILE>] [--compact]
 
 Options:
+  --fast                 Benchmark fast-preview preset (with_fast_preview)
   --warmup <N>           Warmup runs before timing (default: 1)
   --rounds <N>           Timed rounds for median solver latency (default: 5)
   --check-gates          Exit non-zero if DoD benchmark gates fail
@@ -297,6 +300,7 @@ fn cmd_plan(args: &[String]) -> Result<(), CliError> {
     let mut input_path: Option<String> = None;
     let mut preset: Option<String> = None;
     let mut strategy_override: Option<RoutingStrategy> = None;
+    let mut fast = false;
     let mut output_path: Option<String> = None;
     let mut compact = false;
     let mut emit_input = false;
@@ -314,6 +318,7 @@ fn cmd_plan(args: &[String]) -> Result<(), CliError> {
             "--strategy" => {
                 strategy_override = Some(parse_strategy(next_val(args, &mut i, "--strategy")?)?);
             }
+            "--fast" => fast = true,
             "--emit-input" => emit_input = true,
             "-o" | "--output" => output_path = Some(next_val(args, &mut i, "--output")?.to_string()),
             "--compact" => compact = true,
@@ -333,6 +338,9 @@ fn cmd_plan(args: &[String]) -> Result<(), CliError> {
     }
 
     let mut input = load_mission_input(input_path.as_deref(), preset.as_deref())?;
+    if fast {
+        input.config = input.config.with_fast_preview();
+    }
     if let Some(strategy) = strategy_override {
         input.config.strategy = strategy;
     }
@@ -1068,6 +1076,7 @@ fn cmd_export_geojson(args: &[String]) -> Result<(), CliError> {
     let mut plan_path: Option<String> = None;
     let mut positional_path: Option<String> = None;
     let mut strategy_override: Option<RoutingStrategy> = None;
+    let mut fast = false;
     let mut output_path: Option<String> = None;
     let mut compact = false;
 
@@ -1085,6 +1094,7 @@ fn cmd_export_geojson(args: &[String]) -> Result<(), CliError> {
             "--strategy" => {
                 strategy_override = Some(parse_strategy(next_val(args, &mut i, "--strategy")?)?);
             }
+            "--fast" => fast = true,
             "-o" | "--output" => output_path = Some(next_val(args, &mut i, "--output")?.to_string()),
             "--compact" => compact = true,
             arg if arg.starts_with('-') && arg != "-" => {
@@ -1112,6 +1122,9 @@ fn cmd_export_geojson(args: &[String]) -> Result<(), CliError> {
 
     let (plan, input_ctx) = if input_path.is_some() || preset.is_some() {
         let mut inp = load_mission_input(input_path.as_deref(), preset.as_deref())?;
+        if fast {
+            inp.config = inp.config.with_fast_preview();
+        }
         if let Some(strategy) = strategy_override {
             inp.config.strategy = strategy;
         }
@@ -1135,6 +1148,9 @@ fn cmd_export_geojson(args: &[String]) -> Result<(), CliError> {
         if let Ok(bundle) = serde_json::from_str::<MissionBundle>(&text) {
             (bundle.plan, Some(bundle.input))
         } else if let Ok(mut inp) = serde_json::from_str::<MissionInput>(&text) {
+            if fast {
+                inp.config = inp.config.with_fast_preview();
+            }
             if let Some(strategy) = strategy_override {
                 inp.config.strategy = strategy;
             }
@@ -1189,6 +1205,7 @@ struct BenchGates {
 #[derive(Serialize)]
 struct BenchReport {
     build_profile: &'static str,
+    fast_preview: bool,
     row_count: usize,
     warmup_rounds: usize,
     timed_rounds: usize,
@@ -1216,6 +1233,7 @@ struct BenchReport {
 }
 
 fn cmd_bench(args: &[String]) -> Result<(), CliError> {
+    let mut fast = false;
     let mut warmup: usize = 1;
     let mut rounds: usize = 5;
     let mut check_gates = false;
@@ -1231,6 +1249,7 @@ fn cmd_bench(args: &[String]) -> Result<(), CliError> {
                 print!("{HELP_BENCH}");
                 return Ok(());
             }
+            "--fast" => fast = true,
             "--warmup" => {
                 let raw = next_val(args, &mut i, "--warmup")?;
                 warmup = raw
@@ -1275,7 +1294,13 @@ fn cmd_bench(args: &[String]) -> Result<(), CliError> {
 
     let input = synthetic_benchmark_field();
 
-    let mut naive_cfg = input.config.clone();
+    let base_cfg = if fast {
+        input.config.clone().with_fast_preview()
+    } else {
+        input.config.clone()
+    };
+
+    let mut naive_cfg = base_cfg.clone();
     naive_cfg.strategy = RoutingStrategy::NaiveSequentialFishtail;
     let naive_plan = plan_mission(
         &input.rows,
@@ -1286,7 +1311,7 @@ fn cmd_bench(args: &[String]) -> Result<(), CliError> {
     )
     .map_err(|e| CliError::runtime(format!("naive baseline planning failed: {e}")))?;
 
-    let mut opt_cfg = input.config.clone();
+    let mut opt_cfg = base_cfg;
     opt_cfg.strategy = RoutingStrategy::Optimized;
 
     for _ in 0..warmup {
@@ -1366,6 +1391,7 @@ fn cmd_bench(args: &[String]) -> Result<(), CliError> {
 
     let report = BenchReport {
         build_profile,
+        fast_preview: fast,
         row_count: input.rows.len(),
         warmup_rounds: warmup,
         timed_rounds: rounds,
@@ -1467,8 +1493,14 @@ fn format_bench_text(r: &BenchReport) -> String {
         )
     };
 
+    let mode = if r.fast_preview {
+        "fast-preview"
+    } else {
+        "exact"
+    };
+
     format!(
-        "SubPathPlan 12.7 ha Sloped-Field Benchmark ({build}, {rows} rows, {rounds} timed rounds)\n\
+        "SubPathPlan 12.7 ha Sloped-Field Benchmark ({build}, {mode}, {rows} rows, {rounds} timed rounds)\n\
          ------------------------------------------------------------------------\n\
          Total energy (Wh):        naive {n_wh:9.2}  |  optimized {o_wh:9.2}  |  reduction {e_red:6.2}%  [{e_gate} >= {e_tgt:.1}%]\n\
          Headland distance (m):    naive {n_hl:9.2}  |  optimized {o_hl:9.2}  |  reduction {h_red:6.2}%  [{h_gate} >= {h_tgt:.1}%]\n\

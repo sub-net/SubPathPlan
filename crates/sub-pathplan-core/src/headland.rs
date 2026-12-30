@@ -139,6 +139,31 @@ fn candidate_matches_goal(start: Pose2D, goal: Pose2D, segs: &[MotionSegment], r
     dx * dx + dy * dy <= 1e-6 && ang_err <= 1e-3
 }
 
+/// Maximum angular step (`rad`) between sampled points on a headland turn arc.
+/// `PlannerConfig::turn_arc_max_step_rad <= 0` selects the exact default (`0.30 rad`).
+#[inline]
+/// Returns `+0.30` for the exact default, or `-turn_arc_max_step_rad` to select a purely angular
+/// arc step (preview mode).
+fn turn_arc_cap_rad(cfg: &PlannerConfig) -> f64 {
+    if cfg.turn_arc_max_step_rad > 0.0 {
+        -(cfg.turn_arc_max_step_rad as f64)
+    } else {
+        0.30
+    }
+}
+
+/// Sample spacing (`m`) along straight headland transit legs.
+/// `PlannerConfig::transit_sample_step_m <= 0` selects the exact default
+/// (`16 * arc_sample_step_m`, clamped to `4..=12 m`).
+#[inline]
+fn transit_step_m(cfg: &PlannerConfig) -> f64 {
+    if cfg.transit_sample_step_m > 0.0 {
+        cfg.transit_sample_step_m as f64
+    } else {
+        (cfg.arc_sample_step_m as f64 * 16.0).clamp(4.0, 12.0)
+    }
+}
+
 /// Scalar evaluation of a headland turn without retaining sampled waypoints.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TurnEval {
@@ -163,6 +188,7 @@ fn sample_motion_segments_xy_into(
     segs: &[MotionSegment],
     r: f64,
     step_m: f64,
+    arc_cap_rad: f64,
     track_reverse: bool,
     waypoints: &mut Vec<[f64; 3]>,
     edge_rev: &mut Vec<bool>,
@@ -247,7 +273,12 @@ fn sample_motion_segments_xy_into(
                 let cy = cur_pose.y_m + sign * r * c0;
                 let omega = sign * dir * inv_r; // d(theta) / ds
 
-                let max_step = step_m.clamp(0.15, 1.0).min(0.30 * r);
+                let max_step = if arc_cap_rad > 0.0 {
+                    step_m.clamp(0.15, 1.0).min(arc_cap_rad * r)
+                } else {
+                    // Preview mode (`turn_arc_max_step_rad > 0`): purely angular arc step.
+                    -arc_cap_rad * r
+                };
                 let micro_s = (0.008 * r).min(0.25 * seg.length_m).max(1e-4);
                 let need_start_micro = Some(seg_idx) == first_active && micro_s < seg.length_m;
                 let need_end_micro = Some(seg_idx) == last_active && micro_s < seg.length_m;
@@ -1095,6 +1126,7 @@ fn evaluate_turn_candidate_into(
         &segs,
         r,
         step_m,
+        turn_arc_cap_rad(cfg),
         has_reverse,
         waypoints,
         edge_rev,
@@ -1966,7 +1998,7 @@ impl DockTransitCache {
         cfg: &PlannerConfig,
     ) -> Self {
         let margin = (robot.min_turn_radius_m as f64).max(1.5);
-        let step_m = (cfg.arc_sample_step_m as f64 * 16.0).clamp(4.0, 12.0);
+        let step_m = transit_step_m(cfg);
         let west_x = field_bbox[0] - margin;
         let east_x = field_bbox[1] + margin;
         Self {
@@ -2192,7 +2224,7 @@ pub(crate) fn materialize_headland_transit(
 ) -> Vec<[f64; 3]> {
     let margin = (robot.min_turn_radius_m as f64).max(1.5);
     let (buf, len) = build_transit_corners(p_from, p_to, field_bbox, margin, corridor_kind);
-    let step_m = (cfg.arc_sample_step_m as f64 * 16.0).clamp(4.0, 12.0);
+    let step_m = transit_step_m(cfg);
     sample_corner_path(&buf[..len], p_from[2], p_to[2], step_m, cfg.dem.as_ref())
 }
 

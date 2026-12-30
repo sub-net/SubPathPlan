@@ -174,7 +174,21 @@ pub(crate) fn angle_diff(a: f64, b: f64) -> f64 {
 /// Heading in radians from `p0` to `p1` in local ENU (`0` = East `+X`, `+pi/2` = North `+Y`, CCW+).
 #[inline]
 pub(crate) fn heading_2d(p0: [f64; 2], p1: [f64; 2]) -> f64 {
-    atan2(p1[1] - p0[1], p1[0] - p0[0])
+    let dy = p1[1] - p0[1];
+    let dx = p1[0] - p0[0];
+    // Axis-aligned fast path (rows, headland corridors). IEEE 754 `atan2` returns exactly these
+    // correctly rounded constants for these inputs, so results stay bit-identical.
+    if dy == 0.0 && dx > 0.0 {
+        return dy;
+    }
+    if dx == 0.0 && dy != 0.0 {
+        return if dy > 0.0 {
+            core::f64::consts::FRAC_PI_2
+        } else {
+            -core::f64::consts::FRAC_PI_2
+        };
+    }
+    atan2(dy, dx)
 }
 
 /// 2D Euclidean distance in meters.

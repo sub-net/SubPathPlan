@@ -10,10 +10,12 @@ The workspace uses Rust edition 2021 (`rust-version = "1.87"`) with four crates 
 
 | Crate | Artifacts | Purpose |
 |---|---|---|
-| **`sub-pathplan-core`** | `sub_pathplan_core` | `#![no_std]` + `alloc` solver with `#![forbid(unsafe_code)]`, optional `serde` feature, terramechanics energy model, headland kinematics, and CARP sortie splitter. |
+| **`sub-pathplan-core`** | `sub_pathplan_core` | `#![no_std]` + `alloc` solver with `#![forbid(unsafe_code)]`, `default = ["libm"]`, optional `std` hardware-FP and `serde` features, terramechanics energy model, headland kinematics, and CARP sortie splitter. |
 | **`sub-pathplan-cli`** | `sub-pathplan` | Command-line tool for mission planning, invariant validation, energy simulation, GeoJSON export, and benchmarking. |
 | **`sub-pathplan-ffi`** | `libsub_pathplan.so.0`, `libsub_pathplan.a` | Panic-safe C99 FFI (`cdylib`, `staticlib`, `rlib`), `include/sub_pathplan.h`, ELF SONAME `libsub_pathplan.so.0`, and `sub-pathplan.pc`. |
 | **`sub-pathplan-wasm`** | `sub_pathplan_wasm` | `wasm-bindgen` bindings for browser mission previews, GeoJSON overlays, per-sortie State-of-Charge (SoC) curves, and slope heatmaps. |
+
+`sub-pathplan-core` keeps `default = ["libm"]` so bare-metal (`x86_64-unknown-none`) and WebAssembly (`wasm32-unknown-unknown`) targets stay `#![no_std]` without extra flags. On hosted targets, enable the opt-in `std` feature (`features = ["std"]`) to use hardware floating-point instructions instead of software `libm`.
 
 All physical quantities use metric SI units: meters (`m`), meters per second (`m/s`), radians (`rad`), kilograms (`kg`), Watts (`W`), Watt-hours (`Wh`), seconds (`s`), and percent grade (`slope_pct = 100 * dz / ds_horiz`).
 
@@ -85,15 +87,23 @@ let rows = [
 
 let plan = plan_mission(&rows, &headland, dock, &robot, &cfg)?;
 assert!(!plan.sorties.is_empty());
+
+// Interactive fast-preview preset (keeps DEM, cross-aisles, and strategy via with_fast_preview)
+let preview_cfg = PlannerConfig::fast_preview();
+let preview_plan = plan_mission(&rows, &headland, dock, &robot, &preview_cfg)?;
+assert!(!preview_plan.sorties.is_empty());
 ```
+
+Use `PlannerConfig::fast_preview()` for standalone fast previews, or `cfg.with_fast_preview()` to keep an existing DEM, strategy, and cross-aisle list. Fast preview uses coarser turn and transit integration steps and a capped seed budget while keeping zero validation violations and total energy within `0.5%` of `PlannerConfig::default()`.
 
 ### CLI (`sub-pathplan`)
 
 ```bash
 cargo build --release -p sub-pathplan-cli
 
-# Plan a mission from the synthetic 12.7 ha sloped-field preset
+# Plan a mission from the synthetic 12.7 ha sloped-field preset (add --fast for fast preview)
 ./target/release/sub-pathplan plan --preset synthetic-12ha -o mission_plan.json
+./target/release/sub-pathplan plan --preset synthetic-12ha --fast -o preview_plan.json
 
 # Validate coverage, slope, curvature, boundary, and SoC invariants
 ./target/release/sub-pathplan validate --preset synthetic-12ha --plan mission_plan.json
@@ -101,11 +111,12 @@ cargo build --release -p sub-pathplan-cli
 # Export per-segment power and SoC curve as CSV
 ./target/release/sub-pathplan simulate-energy --preset synthetic-12ha --plan mission_plan.json --format csv -o energy.csv
 
-# Export GeoJSON FeatureCollection for GIS inspection
+# Export GeoJSON FeatureCollection for GIS inspection (also supports --fast)
 ./target/release/sub-pathplan export-geojson --preset synthetic-12ha --plan mission_plan.json -o mission.geojson
 
-# Run the 100-row benchmark and verify energy, headland, and latency gates
+# Run the 100-row benchmark and verify exact and fast-preview gates
 ./target/release/sub-pathplan bench --check-gates
+./target/release/sub-pathplan bench --fast --check-gates
 ```
 
 ### C99 FFI (`libsub_pathplan`)
@@ -168,13 +179,20 @@ cargo build --release -p sub-pathplan-cli -p sub-pathplan-ffi
 packaging/build-debs.sh --out-dir dist/
 ```
 
-## Benchmark Gates
+## Benchmark Gates and Performance
 
-`sub-pathplan bench --check-gates` runs a synthetic 12.7 ha sloped field (`100` rows, `150 m` average length, `3.2 m` spacing, `1.8 m` minimum turning radius, `8%` to `16%` slope) and enforces three gates against naive sequential adjacent fishtail routing:
+`sub-pathplan bench --check-gates` runs a synthetic 12.7 ha sloped field (`100` rows, `150 m` average length, `3.2 m` spacing, `1.8 m` minimum turning radius, `8%` to `16%` slope). Both exact default mode and `--fast` mode enforce three gates against naive sequential adjacent fishtail routing:
 
 - **Mission energy reduction:** `>= 12%`
 - **Headland non-productive distance reduction:** `>= 20%`
 - **Release single-core latency:** `< 50 ms`
+
+Measured release results on the 12.7 ha benchmark (`0` validation violations, `min_soc_pct >= 20%`):
+
+| Mode | `linux-amd64` CI | Desktop `x86_64` | Energy reduction | Headland reduction | Energy delta vs exact |
+|---|---:|---:|---:|---:|---:|
+| Exact (`PlannerConfig::default()`) | `1.70 ms` | `~474 to 495 µs` | `14.76%` | `35.42%` | `0.00%` |
+| Fast preview (`--fast` / `fast_preview()`) | `< 1.0 ms` | `~236 µs` | `14.77%` | `35.50%` | `-0.09%` |
 
 ## Research Basis
 

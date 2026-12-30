@@ -577,6 +577,60 @@ mod tests {
     }
 
     #[test]
+    fn fast_preview_keeps_invariants_gates_and_energy_within_half_percent() {
+        let input = synthetic_benchmark_field();
+        let fast_cfg = input.config.clone().with_fast_preview();
+        assert_eq!(
+            PlannerConfig {
+                dem: input.config.dem.clone(),
+                ..PlannerConfig::fast_preview()
+            },
+            fast_cfg
+        );
+        let plan = |cfg: &PlannerConfig| {
+            plan_mission(
+                &input.rows,
+                &input.headland_boundary,
+                input.dock_xyz_m,
+                &input.robot,
+                cfg,
+            )
+            .expect("plan succeeds")
+        };
+        let exact = plan(&input.config);
+        let fast = plan(&fast_cfg);
+        let mut fast_naive_cfg = fast_cfg.clone();
+        fast_naive_cfg.strategy = RoutingStrategy::NaiveSequentialFishtail;
+        let fast_naive = plan(&fast_naive_cfg);
+
+        for (cfg, p) in [(&fast_cfg, &fast), (&fast_naive_cfg, &fast_naive)] {
+            let report = validate_mission(
+                &input.rows,
+                &input.headland_boundary,
+                input.dock_xyz_m,
+                &input.robot,
+                cfg,
+                p,
+            );
+            assert!(report.is_valid, "fast preview plan invalid: {:?}", report.violations);
+        }
+        for s in &fast.sorties {
+            assert!(s.min_soc_pct >= input.robot.reserve_soc_pct);
+        }
+
+        let e_exact = f64::from(exact.total_energy_wh);
+        let e_fast = f64::from(fast.total_energy_wh);
+        let delta_pct = 100.0 * (e_fast - e_exact).abs() / e_exact;
+        assert!(delta_pct < 0.5, "fast preview energy delta {delta_pct:.3}% >= 0.5%");
+
+        let energy_red = 100.0 * (1.0 - e_fast / f64::from(fast_naive.total_energy_wh));
+        let headland_red = 100.0
+            * (1.0 - f64::from(fast.headland_distance_m) / f64::from(fast_naive.headland_distance_m));
+        assert!(energy_red >= 12.0, "fast preview energy reduction {energy_red:.2}% < 12%");
+        assert!(headland_red >= 20.0, "fast preview headland reduction {headland_red:.2}% < 20%");
+    }
+
+    #[test]
     fn benchmark_field_optimization_quality_gates() {
         let input = synthetic_benchmark_field();
         let opt_plan = plan_mission(

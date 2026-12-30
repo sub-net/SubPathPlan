@@ -324,6 +324,78 @@ fn bench_synthetic_field_meets_optimization_and_validation_gates() {
 }
 
 #[test]
+fn fast_preview_plan_validate_geojson_and_bench_gates() {
+    let dir = TempDir::new("fast-preview");
+    let plan_path = dir.join("fast_plan.json");
+
+    let plan_out = run_cli(&[
+        "plan",
+        "--preset",
+        "small-ramp",
+        "--fast",
+        "--output",
+        plan_path.to_str().unwrap(),
+    ]);
+    assert!(
+        plan_out.status.success(),
+        "plan --fast failed: {}",
+        String::from_utf8_lossy(&plan_out.stderr)
+    );
+
+    let val_out = run_cli(&[
+        "validate",
+        "--preset",
+        "small-ramp",
+        "--plan",
+        plan_path.to_str().unwrap(),
+    ]);
+    assert!(
+        val_out.status.success(),
+        "validate on fast plan failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&val_out.stdout),
+        String::from_utf8_lossy(&val_out.stderr)
+    );
+    let val_report: Value = serde_json::from_slice(&val_out.stdout).expect("valid report JSON");
+    assert_eq!(val_report["is_valid"], Value::Bool(true));
+    assert!(val_report["violations"].as_array().unwrap().is_empty());
+
+    let geo_out = run_cli(&["export-geojson", "--preset", "small-ramp", "--fast"]);
+    assert!(
+        geo_out.status.success(),
+        "export-geojson --fast failed: {}",
+        String::from_utf8_lossy(&geo_out.stderr)
+    );
+    let fc: Value = serde_json::from_slice(&geo_out.stdout).expect("valid GeoJSON");
+    assert_eq!(fc["type"], "FeatureCollection");
+    assert!(!fc["features"].as_array().unwrap().is_empty());
+
+    let bench_out = run_cli(&[
+        "bench",
+        "--fast",
+        "--warmup",
+        "0",
+        "--rounds",
+        "1",
+        "--format",
+        "json",
+        "--check-gates",
+    ]);
+    assert!(
+        bench_out.status.success(),
+        "bench --fast --check-gates failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&bench_out.stdout),
+        String::from_utf8_lossy(&bench_out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&bench_out.stdout).expect("valid bench JSON");
+    assert_eq!(report["fast_preview"], Value::Bool(true));
+    assert_eq!(report["row_count"], 100);
+    assert_eq!(report["validation_ok"], Value::Bool(true));
+    assert!(report["energy_reduction_pct"].as_f64().unwrap() >= 12.0);
+    assert!(report["headland_distance_reduction_pct"].as_f64().unwrap() >= 20.0);
+    assert_eq!(report["gates"]["all_passed"], Value::Bool(true));
+}
+
+#[test]
 fn unknown_subcommand_exits_with_usage_code() {
     let out = run_cli(&["does-not-exist"]);
     assert_eq!(out.status.code(), Some(2));

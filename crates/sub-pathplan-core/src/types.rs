@@ -209,8 +209,17 @@ pub struct PlannerConfig {
     pub headland_clearance_m: f32,
     /// Sample spacing along generated headland arcs and transit paths (`m`).
     pub arc_sample_step_m: f32,
+    /// Maximum angular step between sampled points on headland turn arcs (`rad`, `0 < x <= 1`).
+    /// `0.0` selects the exact default (`0.30 rad`).
+    pub turn_arc_max_step_rad: f32,
+    /// Sample spacing along straight headland transit legs (`m`, `0 < x <= 50`).
+    /// `0.0` selects the exact default (`16 * arc_sample_step_m`, clamped to `4..=12 m`).
+    pub transit_sample_step_m: f32,
     /// Maximum iterations for local search refinement.
     pub max_local_search_iters: u32,
+    /// Maximum number of seed row orders screened before the exact split (`0` = all).
+    /// When set, the full skip-row, spatial, and reverse spatial orders are kept first.
+    pub max_seed_orders: u32,
     /// Optional terrain DEM grid for elevation and cross-slope sampling.
     pub dem: Option<DemGrid>,
     /// When `true` and `dem` is `Some`, sample waypoint `z_up_m` from the DEM.
@@ -229,12 +238,44 @@ impl Default for PlannerConfig {
             reverse_penalty_factor: 1.45,
             headland_clearance_m: 0.25,
             arc_sample_step_m: 0.5,
+            turn_arc_max_step_rad: 0.0,
+            transit_sample_step_m: 0.0,
             max_local_search_iters: 64,
+            max_seed_orders: 0,
             dem: None,
             sample_z_from_dem: false,
             cross_aisles: Vec::new(),
             strategy: RoutingStrategy::Optimized,
         }
+    }
+}
+
+impl PlannerConfig {
+    /// Coarse-integration preset for interactive previews and rapid parameter sweeps.
+    ///
+    /// Uses `2.5 m` straight turn-leg sample spacing, `1.0 rad` maximum arc step, `50 m` transit
+    /// sample spacing, the 5 highest-priority seed orders, and no local-search pass. Plans
+    /// still pass [`crate::validate_mission`] (containment, curvature, tangent, State-of-Charge,
+    /// and coverage invariants), but the coarser terrain integration can miss slope features
+    /// shorter than the sample spacing. Use [`PlannerConfig::default`] for final mission plans.
+    ///
+    /// Only the integration and search knobs differ from [`PlannerConfig::default`]. To keep an
+    /// existing `dem`, `cross_aisles`, and `strategy`, use [`PlannerConfig::with_fast_preview`].
+    #[must_use]
+    pub fn fast_preview() -> Self {
+        Self::default().with_fast_preview()
+    }
+
+    /// Applies the [`PlannerConfig::fast_preview`] integration and search knobs to an existing
+    /// configuration, keeping its `dem`, `cross_aisles`, `strategy`, and turn penalties.
+    #[must_use]
+    pub fn with_fast_preview(mut self) -> Self {
+        self.arc_sample_step_m = 2.5;
+        self.turn_arc_max_step_rad = 1.0;
+        self.transit_sample_step_m = 50.0;
+        self.max_local_search_iters = 0;
+        self.max_seed_orders = 5;
+        self
     }
 }
 

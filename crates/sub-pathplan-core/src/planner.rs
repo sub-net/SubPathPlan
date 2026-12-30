@@ -202,6 +202,8 @@ fn validate_config(cfg: &PlannerConfig) -> Result<(), PlanError> {
         cfg.reverse_penalty_factor,
         cfg.headland_clearance_m,
         cfg.arc_sample_step_m,
+        cfg.turn_arc_max_step_rad,
+        cfg.transit_sample_step_m,
     ];
     if vals.iter().any(|v| !v.is_finite()) {
         return Err(PlanError::InvalidInput(String::from(
@@ -226,6 +228,16 @@ fn validate_config(cfg: &PlannerConfig) -> Result<(), PlanError> {
     if cfg.arc_sample_step_m <= 0.0 {
         return Err(PlanError::InvalidInput(String::from(
             "arc_sample_step_m must be positive",
+        )));
+    }
+    if !(0.0..=1.0).contains(&cfg.turn_arc_max_step_rad) {
+        return Err(PlanError::InvalidInput(String::from(
+            "turn_arc_max_step_rad must be in 0..=1 rad (0 = default)",
+        )));
+    }
+    if !(0.0..=50.0).contains(&cfg.transit_sample_step_m) {
+        return Err(PlanError::InvalidInput(String::from(
+            "transit_sample_step_m must be in 0..=50 m (0 = default)",
         )));
     }
     if let Some(dem) = &cfg.dem {
@@ -578,6 +590,11 @@ struct PrinsFastScratch {
     dp_hd: Vec<f64>,
     pos: Vec<ChainPos>,
     start: Vec<ChainStart>,
+    /// Spatial rank of each task (`u32::MAX` when unset).
+    rank: Vec<u32>,
+    /// Memo of opposite-direction fast turn costs `[F->R, R->F]` for spatial-rank neighbours
+    /// `delta in {-2, -1, +1, +2}` (`NaN` = not yet computed). Shared by all seed orders.
+    opp_memo: Vec<[(f64, f64); 2]>,
 }
 
 impl PrinsFastScratch {
@@ -588,7 +605,53 @@ impl PrinsFastScratch {
             dp_hd: Vec::with_capacity(m + 1),
             pos: Vec::with_capacity(m + 1),
             start: Vec::with_capacity(m),
+            rank: Vec::new(),
+            opp_memo: Vec::new(),
         }
+    }
+
+    /// Enables the neighbour memo for orders built from `spatial`.
+    fn set_spatial_rank(&mut self, spatial: &[usize]) {
+        let m = spatial.len();
+        self.rank.clear();
+        self.rank.resize(m, u32::MAX);
+        for (r, &t) in spatial.iter().enumerate() {
+            self.rank[t] = r as u32;
+        }
+        self.opp_memo.clear();
+        self.opp_memo.resize(m * 4, [(f64::NAN, f64::NAN); 2]);
+    }
+
+    /// Returns the opposite-direction fast turn costs `(a:F -> b:R, a:R -> b:F)`.
+    #[inline]
+    fn opp_pair(
+        &mut self,
+        tasks: &[CompactTask],
+        a: usize,
+        b: usize,
+        tp: &FastTurnParams,
+    ) -> [(f64, f64); 2] {
+        let compute = || {
+            [
+                estimate_turn_cost_fast(&tasks[a], 0, &tasks[b], 1, tp),
+                estimate_turn_cost_fast(&tasks[a], 1, &tasks[b], 0, tp),
+            ]
+        };
+        if self.rank.len() != tasks.len() {
+            return compute();
+        }
+        let slot = match self.rank[b] as i64 - self.rank[a] as i64 {
+            -2 => 0,
+            -1 => 1,
+            1 => 2,
+            2 => 3,
+            _ => return compute(),
+        };
+        let e = &mut self.opp_memo[a * 4 + slot];
+        if e[0].0.is_nan() {
+            *e = compute();
+        }
+        *e
     }
 }
 
@@ -615,8 +678,9 @@ fn evaluate_order_prins_fast(
         let a = &tasks[order[u]];
         let b = &tasks[order[u + 1]];
         let mut mat = [[(f64::INFINITY, f64::INFINITY); 2]; 2];
-        mat[0][1] = estimate_turn_cost_fast(a, 0, b, 1, tp);
-        mat[1][0] = estimate_turn_cost_fast(a, 1, b, 0, tp);
+        let opp = scratch.opp_pair(tasks, order[u], order[u + 1], tp);
+        mat[0][1] = opp[0];
+        mat[1][0] = opp[1];
         for di in 0..2 {
             let p_exit = a.exit_xy[di];
             let p_entry = b.entry_xy[di];
@@ -681,8 +745,12 @@ fn evaluate_order_prins_fast(
             }
             let base_hd = dp_hd[i];
             let st = start[i];
-            for j in (i + 1)..=m {
-                let p = &pos[j];
+            // Bounds-check-free zipped walk over `j = i+1..=m`.
+            let lanes = pos[i + 1..]
+                .iter()
+                .zip(dp_e[i + 1..].iter_mut())
+                .zip(dp_hd[i + 1..].iter_mut());
+            for ((p, de), dh) in lanes {
                 let sub_e0 = st.k_e[0] + p.a[0];
                 let sub_e1 = st.k_e[1] + p.a[1];
                 if sub_e0 > usable_wh && sub_e1 > usable_wh {
@@ -690,27 +758,21 @@ fn evaluate_order_prins_fast(
                 }
                 let s0 = sub_e0 + p.ex_e[0];
                 let s1 = sub_e1 + p.ex_e[1];
-                let mut best_se = f64::INFINITY;
-                let mut best_shd = f64::INFINITY;
-                if s0 <= lim {
-                    best_se = s0;
-                    best_shd = st.k_hd[0] + p.ahd[0] + p.ex_hd[0];
-                }
-                if s1 <= lim {
-                    let shd1 = st.k_hd[1] + p.ahd[1] + p.ex_hd[1];
-                    if s1 + 1e-4 * shd1 < best_se + 1e-4 * best_shd {
-                        best_se = s1;
-                        best_shd = shd1;
-                    }
-                }
-                if best_se.is_finite() {
-                    let cand_total_e = base_e + best_se;
-                    let cand_total_hd = base_hd + best_shd;
-                    if cand_total_e + 1e-4 * cand_total_hd < dp_e[j] + 1e-4 * dp_hd[j] {
-                        dp_e[j] = cand_total_e;
-                        dp_hd[j] = cand_total_hd;
-                    }
-                }
+                let shd0 = st.k_hd[0] + p.ahd[0] + p.ex_hd[0];
+                let shd1 = st.k_hd[1] + p.ahd[1] + p.ex_hd[1];
+                // Branch-free chain selection (unpredictable comparisons lower to selects).
+                let f0 = s0 <= lim;
+                let f1 = s1 <= lim;
+                let sc0 = if f0 { s0 + 1e-4 * shd0 } else { f64::INFINITY };
+                let sc1 = if f1 { s1 + 1e-4 * shd1 } else { f64::INFINITY };
+                let use1 = sc1 < sc0;
+                let best_se = if use1 { s1 } else { s0 };
+                let best_shd = if use1 { shd1 } else { shd0 };
+                let cand_total_e = base_e + best_se;
+                let cand_total_hd = base_hd + best_shd;
+                let upd = (f0 | f1) & (cand_total_e + 1e-4 * cand_total_hd < *de + 1e-4 * *dh);
+                *de = if upd { cand_total_e } else { *de };
+                *dh = if upd { cand_total_hd } else { *dh };
             }
         }
         return (dp_e[m], dp_hd[m]);
@@ -834,20 +896,26 @@ fn estimate_skip_stride(tasks: &[Task], spatial: &[usize], robot: &RobotProfile)
 
 /// Builds deterministic candidate row orderings including local-block skip-row Boustrophedon,
 /// full-field skip-row Boustrophedon, and spatial sweep.
-fn build_candidate_orders(tasks: &[Task], spatial: &[usize], stride: usize) -> Vec<Vec<usize>> {
+/// Each candidate carries a priority tag (lower = tried first when `max_seed_orders` truncates):
+/// full skip-row `0`, spatial `1`, reverse spatial `2`, then block variants from largest block.
+fn build_candidate_orders(
+    tasks: &[Task],
+    spatial: &[usize],
+    stride: usize,
+) -> Vec<(u8, Vec<usize>)> {
     let m = tasks.len();
     if m <= 1 {
-        return vec![(0..m).collect()];
+        return vec![(0, (0..m).collect())];
     }
 
-    let mut candidates: Vec<Vec<usize>> = Vec::new();
+    let mut candidates: Vec<(u8, Vec<usize>)> = Vec::new();
     // 1. Plain spatial sweep.
-    candidates.push(spatial.to_vec());
+    candidates.push((1, spatial.to_vec()));
 
     if stride > 1 {
         // 2. Race-track return-to-near-side skip-row Boustrophedon blocks (for stride == 2).
         if stride == 2 {
-            for block_sz in [8usize, 12, 16] {
+            for (block_sz, prio) in [(8usize, 7u8), (12, 5), (16, 3)] {
                 let mut order = Vec::with_capacity(m);
                 let mut base = 0;
                 while base < m {
@@ -889,14 +957,14 @@ fn build_candidate_orders(tasks: &[Task], spatial: &[usize], stride: usize) -> V
                         base = m;
                     }
                 }
-                candidates.push(order.clone());
+                candidates.push((prio, order.clone()));
                 let mut rev_order = order;
                 rev_order.reverse();
-                candidates.push(rev_order);
+                candidates.push((prio + 1, rev_order));
             }
         } else {
             // 3. General local-block skip-row Boustrophedon for stride >= 3.
-            for mult in [3usize, 6usize] {
+            for (mult, prio) in [(3usize, 5u8), (6, 3)] {
                 let block_sz = (mult * stride).max(2 * stride + 2);
                 let mut order = Vec::with_capacity(m);
                 let mut base = 0;
@@ -912,10 +980,10 @@ fn build_candidate_orders(tasks: &[Task], spatial: &[usize], stride: usize) -> V
                     }
                     base = end;
                 }
-                candidates.push(order.clone());
+                candidates.push((prio, order.clone()));
                 let mut rev_order = order;
                 rev_order.reverse();
-                candidates.push(rev_order);
+                candidates.push((prio + 1, rev_order));
             }
         }
 
@@ -928,13 +996,13 @@ fn build_candidate_orders(tasks: &[Task], spatial: &[usize], stride: usize) -> V
                 k += stride;
             }
         }
-        candidates.push(full_skip);
+        candidates.push((0, full_skip));
     }
 
     // 5. Reverse spatial sweep.
     let mut rev_spatial = spatial.to_vec();
     rev_spatial.reverse();
-    candidates.push(rev_spatial);
+    candidates.push((2, rev_spatial));
 
     candidates
 }
@@ -1983,10 +2051,15 @@ pub fn plan_mission(
             let spatial =
                 candidates_spatial_order(&tasks).unwrap_or_else(|| (0..tasks.len()).collect());
             let stride = estimate_skip_stride(&tasks, &spatial, robot);
-            let raw_candidates = build_candidate_orders(&tasks, &spatial, stride);
+            let mut raw_candidates = build_candidate_orders(&tasks, &spatial, stride);
+            if cfg.max_seed_orders > 0 {
+                // Budgeted preview search: keep the highest-priority seed orders only.
+                raw_candidates.sort_by_key(|c| c.0);
+                raw_candidates.truncate(cfg.max_seed_orders as usize);
+            }
             // Deduplicate identical candidate orders before Prins screening.
             let mut candidates: Vec<Vec<usize>> = Vec::with_capacity(raw_candidates.len());
-            for cand in raw_candidates {
+            for (_, cand) in raw_candidates {
                 if !candidates.iter().any(|prev| prev == &cand) {
                     candidates.push(cand);
                 }
@@ -1996,6 +2069,7 @@ pub fn plan_mission(
                 tasks.iter().map(CompactTask::from_task).collect();
             let tp = FastTurnParams::new(robot, cfg);
             let mut prins_scratch = PrinsFastScratch::with_capacity(tasks.len());
+            prins_scratch.set_spatial_rank(&spatial);
 
             let mut best_fast_score = f64::INFINITY;
             let mut best_seed_score = (f64::INFINITY, f64::INFINITY);
