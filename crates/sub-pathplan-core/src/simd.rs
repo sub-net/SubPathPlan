@@ -1,10 +1,14 @@
 //! Optional runtime CPU dispatch for the hot planner kernels (`simd` feature).
 //!
-//! With `simd`, [`dispatch`] runs a named [`pulp::WithSimd`] operation inside a `pulp` dispatch
-//! context so the inlined kernel body is compiled once for baseline `x86-64` (SSE2) and once for
-//! `x86-64-v3` (AVX2 + FMA), selecting the best variant at runtime. Using named `WithSimd`
-//! structs (instead of generic closures) guarantees LLVM inlines every `#[inline(always)]` kernel
-//! inside the `#[target_feature(enable = "avx2,fma")]` trampoline.
+//! With `simd`, [`dispatch_simd`] runs a named [`pulp::WithSimd`] operation inside a `pulp` dispatch
+//! context so the inlined kernel body is compiled once for baseline `x86-64` (SSE2, with SSE4.1/4.2
+//! used when LLVM selects them) and once for `x86-64-v3` (AVX2 + FMA), selecting the best variant
+//! at runtime. AArch64 uses NEON. Using named `WithSimd` structs (instead of generic closures)
+//! guarantees LLVM inlines every `#[inline(always)]` kernel inside the matching trampoline.
+//!
+//! Under `no_std` the `simd` feature is off, so kernels stay on the compile-time
+//! `cfg(target_feature)` path (SSE2/SSE4, NEON, or WASM SIMD128). Runtime x86 CPU checks apply
+//! only with `std` + `simd`.
 
 #[cfg(feature = "simd")]
 use core::sync::atomic::{AtomicBool, Ordering};

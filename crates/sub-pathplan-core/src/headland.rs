@@ -2442,12 +2442,8 @@ fn step_turn_batch8(
         st.tot_wh[l] += wh * m;
         let al = abs_l * m;
         let ac = abs_c * m;
-        if al > st.max_long[l] {
-            st.max_long[l] = al;
-        }
-        if ac > st.max_cross[l] {
-            st.max_cross[l] = ac;
-        }
+        st.max_long[l] = st.max_long[l].max(al);
+        st.max_cross[l] = st.max_cross[l].max(ac);
         st.prev_x[l] = if act { sx[l] } else { st.prev_x[l] };
         st.prev_y[l] = if act { sy[l] } else { st.prev_y[l] };
         st.prev_z[l] = if act { zs[l] } else { st.prev_z[l] };
@@ -3929,12 +3925,8 @@ fn eval_single_leg_both_dirs(
                 v_dist[lane] += ds;
                 v_fwd[lane] += (pd_fwd + aux).max(0.0) * dur_h;
                 v_rev[lane] += (pd_rev + aux).max(0.0) * dur_h;
-                if abs_long > v_ml[lane] {
-                    v_ml[lane] = abs_long;
-                }
-                if abs_cross > v_mc[lane] {
-                    v_mc[lane] = abs_cross;
-                }
+                v_ml[lane] = v_ml[lane].max(abs_long);
+                v_mc[lane] = v_mc[lane].max(abs_cross);
             }
             if flag {
                 for lane in 0..8 {

@@ -279,12 +279,8 @@ fn eval_edge_dem_subdivided_both_dirs(
             v_dist[lane] += ds;
             v_fwd[lane] += (pd_fwd + aux).max(0.0) * dur_h;
             v_rev[lane] += (pd_rev + aux).max(0.0) * dur_h;
-            if abs_l > v_ml[lane] {
-                v_ml[lane] = abs_l;
-            }
-            if abs_c > v_mc[lane] {
-                v_mc[lane] = abs_c;
-            }
+            v_ml[lane] = v_ml[lane].max(abs_l);
+            v_mc[lane] = v_mc[lane].max(abs_c);
         }
         if flag {
             for lane in 0..8 {
