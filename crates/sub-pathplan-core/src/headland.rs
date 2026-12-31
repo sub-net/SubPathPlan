@@ -261,7 +261,9 @@ fn sample_motion_segments_xy_into(
     let total_len: f64 = segs.iter().map(|s| s.length_m).sum();
     waypoints.clear();
     edge_rev.clear();
-    let est_pts = (((total_len / step_m.max(0.25)) as usize) + 8).min(MAX_SAMPLES_PER_SEG * 3 + 16);
+    let est_pts = ((total_len / step_m.max(0.25)) as usize)
+        .saturating_add(8)
+        .min(MAX_SAMPLES_PER_SEG * 3 + 16);
     if waypoints.capacity() < est_pts {
         waypoints.reserve(est_pts - waypoints.len());
     }
@@ -495,7 +497,11 @@ fn fill_waypoint_z(
             i += 4;
         }
         while i < n - 1 {
-            waypoints[i][2] = grid.sample_elevation(waypoints[i][0], waypoints[i][1]);
+            let (z, _, _) = grid.sample_elev_and_grad_f32(
+                (waypoints[i][0] - oe) as f32,
+                (waypoints[i][1] - on) as f32,
+            );
+            waypoints[i][2] = z as f64;
             i += 1;
         }
     } else if total_len > 1e-9 {
@@ -958,6 +964,7 @@ struct StreamTurnCtx {
     max_cross_lim: f32,
     inv_3600: f32,
     inv_tl: f32,
+    z_ref_f32: f32,
     ez0: f32,
     ez1: f32,
     dz_tot: f32,
@@ -992,7 +999,11 @@ fn flush_turn_chunk_8(
 
     let has_dem = dem.is_some();
     let (mut zs, gxs, gys) = if let Some(grid) = dem {
-        grid.sample_elev_and_grad_x8_f32(bx, by)
+        let (mut gz, gx, gy) = grid.sample_elev_and_grad_x8_f32(bx, by);
+        for z in &mut gz {
+            *z -= ctx.z_ref_f32;
+        }
+        (gz, gx, gy)
     } else {
         let mut lz = [ctx.ez0; 8];
         if ctx.inv_tl > 0.0 {
@@ -1185,7 +1196,11 @@ fn flush_turn_chunk_4(
 
     let has_dem = dem.is_some();
     let (mut zs, gxs, gys) = if let Some(grid) = dem {
-        grid.sample_elev_and_grad_x4_f32(bx, by)
+        let (mut gz, gx, gy) = grid.sample_elev_and_grad_x4_f32(bx, by);
+        for z in &mut gz {
+            *z -= ctx.z_ref_f32;
+        }
+        (gz, gx, gy)
     } else {
         let mut lz = [ctx.ez0; 4];
         if ctx.inv_tl > 0.0 {
@@ -1399,12 +1414,9 @@ fn eval_forward_turn_streaming_f32(
         } else {
             0.0
         },
-        ez0: if dem.is_some() { exit_z_m as f32 } else { 0.0_f32 },
-        ez1: if dem.is_some() {
-            entry_z_m as f32
-        } else {
-            (entry_z_m - exit_z_m) as f32
-        },
+        z_ref_f32: exit_z_m as f32,
+        ez0: 0.0_f32,
+        ez1: (entry_z_m - exit_z_m) as f32,
         dz_tot: (entry_z_m - exit_z_m) as f32,
         max_long_pct: robot.max_long_slope_pct,
         max_cross_pct: robot.max_cross_slope_pct,
@@ -1623,7 +1635,7 @@ fn eval_forward_turn_streaming_f32(
             let is_last = idx + 1 == buf_len;
             let (z, gx_cur, gy_cur) = if let Some(grid) = dem {
                 let (gz, gx, gy) = grid.sample_elev_and_grad_f32(x, y);
-                (if is_last { ctx.ez1 } else { gz }, gx, gy)
+                (if is_last { ctx.ez1 } else { gz - ctx.z_ref_f32 }, gx, gy)
             } else {
                 let lz = if is_last {
                     ctx.ez1
@@ -1745,13 +1757,9 @@ fn eval_forward_turn_fused(
     } else {
         0.0
     };
-    let ez0 = if has_dem { exit_z_m as f32 } else { 0.0_f32 };
-    let ez1 = if has_dem {
-        entry_z_m as f32
-    } else {
-        (entry_z_m - exit_z_m) as f32
-    };
-    let z_off = if has_dem { 0.0_f64 } else { exit_z_m };
+    let z_ref_f32 = exit_z_m as f32;
+    let ez0 = 0.0_f32;
+    let ez1 = (entry_z_m - exit_z_m) as f32;
     let dz_tot = (entry_z_m - exit_z_m) as f32;
 
     let mut total_dist = 0.0_f64;
@@ -1783,7 +1791,12 @@ fn eval_forward_turn_fused(
             ss[lane] = wp[2] as f32;
         }
         let (mut zs, gxs, gys) = if let Some(grid) = dem {
-            grid.sample_elev_and_grad_x4_f32(xs, ys)
+            let (mut gz, gx, gy) = grid.sample_elev_and_grad_x4_f32(xs, ys);
+            for lane in 0..4 {
+                waypoints[k + lane][2] = gz[lane] as f64;
+                gz[lane] -= z_ref_f32;
+            }
+            (gz, gx, gy)
         } else {
             let mut lz = [ez0; 4];
             if inv_tl > 0.0 {
@@ -1791,13 +1804,14 @@ fn eval_forward_turn_fused(
                     lz[lane] = ez0 + (ss[lane] * inv_tl).clamp(0.0, 1.0) * dz_tot;
                 }
             }
+            for lane in 0..4 {
+                waypoints[k + lane][2] = exit_z_m + (lz[lane] as f64);
+            }
             (lz, [0.0; 4], [0.0; 4])
         };
         if k + 3 == n - 1 {
             zs[3] = ez1;
-        }
-        for lane in 0..4 {
-            waypoints[k + lane][2] = z_off + (zs[lane] as f64);
+            waypoints[k + 3][2] = entry_z_m;
         }
 
         let px = [prev_x, xs[0], xs[1], xs[2]];
@@ -1952,18 +1966,27 @@ fn eval_forward_turn_fused(
         let is_last = k == n - 1;
         let (z, gx_cur, gy_cur) = if let Some(grid) = dem {
             let (gz, gx, gy) = grid.sample_elev_and_grad_f32(x, y);
-            (if is_last { ez1 } else { gz }, gx, gy)
+            if is_last {
+                waypoints[k][2] = entry_z_m;
+                (ez1, gx, gy)
+            } else {
+                waypoints[k][2] = gz as f64;
+                (gz - z_ref_f32, gx, gy)
+            }
         } else {
             let lz = if is_last {
+                waypoints[k][2] = entry_z_m;
                 ez1
             } else if inv_tl > 0.0 {
-                ez0 + ((wp[2] as f32) * inv_tl).clamp(0.0, 1.0) * dz_tot
+                let rel = ez0 + ((wp[2] as f32) * inv_tl).clamp(0.0, 1.0) * dz_tot;
+                waypoints[k][2] = exit_z_m + (rel as f64);
+                rel
             } else {
+                waypoints[k][2] = exit_z_m;
                 ez0
             };
             (lz, 0.0, 0.0)
         };
-        waypoints[k][2] = z_off + (z as f64);
 
         let dx = x - prev_x;
         let dy = y - prev_y;
@@ -2291,6 +2314,7 @@ struct TurnBatch8Ctx {
     rx1: [f32; 8],
     ry0: [f32; 8],
     ry1: [f32; 8],
+    z_ref_f32: [f32; 8],
     ez0: [f32; 8],
     ez1: [f32; 8],
     dz_tot: [f32; 8],
@@ -2338,7 +2362,11 @@ fn step_turn_batch8(
 
     let has_dem = dem.is_some();
     let (mut zs, gxs, gys) = if let Some(grid) = dem {
-        grid.sample_elev_and_grad_x8_f32(sx, sy)
+        let (mut gz, gx, gy) = grid.sample_elev_and_grad_x8_f32(sx, sy);
+        for l in 0..8 {
+            gz[l] -= ctx.z_ref_f32[l];
+        }
+        (gz, gx, gy)
     } else {
         let mut lz = ctx.ez0;
         for l in 0..8 {
@@ -2474,6 +2502,7 @@ pub(crate) fn eval_antiparallel_dubins_batch8(
     let mut rx1s = [0.0_f32; 8];
     let mut ry0s = [0.0_f32; 8];
     let mut ry1s = [0.0_f32; 8];
+    let mut z_ref_f32s = [0.0_f32; 8];
     let mut ez0s = [0.0_f32; 8];
     let mut ez1s = [0.0_f32; 8];
     let mut dz_tots = [0.0_f32; 8];
@@ -2617,16 +2646,9 @@ pub(crate) fn eval_antiparallel_dubins_batch8(
         rx1s[l] = (bx1 - lox) as f32;
         ry0s[l] = (by0 - loy) as f32;
         ry1s[l] = (by1 - loy) as f32;
-        ez0s[l] = if dem.is_some() {
-            it.exit_z_m as f32
-        } else {
-            0.0_f32
-        };
-        ez1s[l] = if dem.is_some() {
-            it.entry_z_m as f32
-        } else {
-            (it.entry_z_m - it.exit_z_m) as f32
-        };
+        z_ref_f32s[l] = it.exit_z_m as f32;
+        ez0s[l] = 0.0_f32;
+        ez1s[l] = (it.entry_z_m - it.exit_z_m) as f32;
         dz_tots[l] = (it.entry_z_m - it.exit_z_m) as f32;
         let tot_l = len1 + p + len2;
         inv_tls[l] = if tot_l > 1e-9 {
@@ -2680,6 +2702,7 @@ pub(crate) fn eval_antiparallel_dubins_batch8(
             rx1s[l] = rx1s[ref_l];
             ry0s[l] = ry0s[ref_l];
             ry1s[l] = ry1s[ref_l];
+            z_ref_f32s[l] = z_ref_f32s[ref_l];
             ez0s[l] = ez0s[ref_l];
             ez1s[l] = ez1s[ref_l];
             dz_tots[l] = dz_tots[ref_l];
@@ -2735,6 +2758,7 @@ pub(crate) fn eval_antiparallel_dubins_batch8(
         rx1: rx1s,
         ry0: ry0s,
         ry1: ry1s,
+        z_ref_f32: z_ref_f32s,
         ez0: ez0s,
         ez1: ez1s,
         dz_tot: dz_tots,
@@ -3770,8 +3794,9 @@ fn eval_single_leg_both_dirs(
     let (oe, on) = dem.map_or((a[0], a[1]), |g| (g.origin_east_m, g.origin_north_m));
     let ax_rel = (a[0] - oe) as f32;
     let ay_rel = (a[1] - on) as f32;
-    let ez_a = z_a as f32;
-    let ez_b = z_b as f32;
+    let z_ref_f32 = z_a as f32;
+    let ez_a = 0.0_f32;
+    let ez_b = (z_b - z_a) as f32;
 
     let mut prev_z = ez_a;
     let mut prev_grad = if let Some(grid) = dem {
@@ -3814,6 +3839,9 @@ fn eval_single_leg_both_dirs(
                 ay_rel + (kf0 + 7.0) * dy_step,
             ];
             let (mut zs, gxs, gys) = grid.sample_elev_and_grad_x8_f32(xs, ys);
+            for z in &mut zs {
+                *z -= z_ref_f32;
+            }
             if k + 7 == n {
                 zs[7] = ez_b;
             }
@@ -3945,6 +3973,9 @@ fn eval_single_leg_both_dirs(
                 ay_rel + (kf0 + 3.0) * dy_step,
             ];
             let (mut zs, gxs, gys) = grid.sample_elev_and_grad_x4_f32(xs, ys);
+            for z in &mut zs {
+                *z -= z_ref_f32;
+            }
             if k + 3 == n {
                 zs[3] = ez_b;
             }
@@ -4038,7 +4069,7 @@ fn eval_single_leg_both_dirs(
         let is_final = k == n;
         let (z, cur_grad) = if let Some(grid) = dem {
             let (gz, gx, gy) = grid.sample_elev_and_grad_f32(x, y);
-            (if is_final { ez_b } else { gz }, (gx, gy))
+            (if is_final { ez_b } else { gz - z_ref_f32 }, (gx, gy))
         } else {
             let lz = if is_final {
                 ez_b
@@ -4145,8 +4176,10 @@ fn eval_one_step_both_dirs(
     let ux = ((b[0] - a[0]) / d) as f32;
     let uy = ((b[1] - a[1]) / d) as f32;
     let dsh = d as f32;
-    let dz = (z_b - z_a) as f32;
-    let long_pct = 100.0_f32 * dz / dsh;
+    let dz_f64 = z_b - z_a;
+    let dz = dz_f64 as f32;
+    let long_pct_f64 = 100.0 * dz_f64 / d;
+    let long_pct = long_pct_f64 as f32;
     let (_, gx0, gy0) = dem.sample_elev_and_grad_f32(
         (a[0] - dem.origin_east_m) as f32,
         (a[1] - dem.origin_north_m) as f32,
@@ -4156,9 +4189,10 @@ fn eval_one_step_both_dirs(
         (b[1] - dem.origin_north_m) as f32,
     );
     let cross_pct = 100.0_f32 * (0.5_f32 * (gx0 + gx1) * (-uy) + 0.5_f32 * (gy0 + gy1) * ux);
-    let abs_l = fabs_f32(long_pct);
+    let abs_l = fabs(long_pct_f64);
     let abs_c = fabs_f32(cross_pct);
-    if abs_l > robot.max_long_slope_pct + 1e-5 || abs_c > robot.max_cross_slope_pct + 1e-5 {
+    if abs_l > (robot.max_long_slope_pct as f64) + 1e-5 || abs_c > robot.max_cross_slope_pct + 1e-5
+    {
         return Err(SegmentHazard::SlopeExceeded {
             long_slope_pct: long_pct,
             max_long_slope_pct: robot.max_long_slope_pct,
@@ -4194,9 +4228,21 @@ fn eval_one_step_both_dirs(
         dur,
         wh_fwd: ((pd_fwd + aux).max(0.0) as f64) * dur_h,
         wh_rev: ((pd_rev + aux).max(0.0) as f64) * dur_h,
-        max_long: abs_l as f64,
+        max_long: abs_l,
         max_cross: abs_c as f64,
     })
+}
+
+/// Samples a DEM elevation using the exact same relative-`f32` bilinear kernel as
+/// `fill_waypoint_z` and `eval_single_leg_both_dirs`, ensuring bit-identical interior elevations
+/// between prefix evaluation and materialized transit waypoints.
+#[inline(always)]
+fn sample_dem_z_matched(dem: &DemGrid, x: f64, y: f64) -> f64 {
+    let (z, _, _) = dem.sample_elev_and_grad_f32(
+        (x - dem.origin_east_m) as f32,
+        (y - dem.origin_north_m) as f32,
+    );
+    z as f64
 }
 
 /// Evaluates a single 90° quarter-circle corridor fillet in BOTH directions (`a -> b` and
@@ -4245,7 +4291,7 @@ fn eval_quarter_fillet_both_dirs_dem(
         let next_z = if k == n_arc {
             z_end
         } else {
-            dem.sample_elevation(next_p[0], next_p[1])
+            sample_dem_z_matched(dem, next_p[0], next_p[1])
         };
         let step = eval_one_step_both_dirs(prev_p, prev_z, next_p, next_z, robot, dem)?;
         acc = acc.combine(step);
@@ -4414,14 +4460,14 @@ impl DockTransitCache {
             let z_s1 = if t1 <= 1e-9 && fabs(side_x - dock_x) <= 1e-9 {
                 dock_z
             } else {
-                dem.sample_elevation(side_x, y_start1)
+                sample_dem_z_matched(dem, side_x, y_start1)
             };
             let sx0 = if side_x >= dock_x { 1.0 } else { -1.0 };
             let p1_in_x = side_x - sx0 * t1;
             let l0_len = fabs(p1_in_x - dock_x);
             let (z_p1_in, l0_res) = if l0_len > 1e-9 {
                 let z_in = if t1 > 1e-9 {
-                    dem.sample_elevation(p1_in_x, dock_y)
+                    sample_dem_z_matched(dem, p1_in_x, dock_y)
                 } else {
                     z_s1
                 };
@@ -4465,7 +4511,7 @@ impl DockTransitCache {
             (z_s1, combined)
         });
 
-        let z_end1 = dem.sample_elevation(side_x, y_end1);
+        let z_end1 = sample_dem_z_matched(dem, side_x, y_end1);
         let Ok(base) = base_res else {
             return (z_end1, base_res);
         };
@@ -4505,7 +4551,7 @@ impl DockTransitCache {
             let prev_idx = table.len() - 1;
             let (prev_z, prev_res) = table[prev_idx];
             let next_y = y_start1 + sign_y * (table.len() as f64) * step_m;
-            let next_z = dem.sample_elevation(side_x, next_y);
+            let next_z = sample_dem_z_matched(dem, side_x, next_y);
             let next_res = match prev_res {
                 Err(h) => Err(h),
                 Ok(acc) => {
@@ -4672,6 +4718,45 @@ impl DockTransitCache {
                 }
             }
 
+            // For skid-steer robots (`R_min == 0`) using sharp 90-degree corridor corners, verify
+            // worst-case lateral cross-slope over both in-place corner pivots against the DEM.
+            let mut skid_corridor_pivot_cross = 0.0_f64;
+            if kind != 0 && r <= 1e-9 && dem.is_some() {
+                let sign_y = if row_pt[1] >= self.dock_xyz_m[1] { 1.0 } else { -1.0 };
+                let h_vert = if sign_y > 0.0 { FRAC_PI_2 } else { -FRAC_PI_2 };
+                if l0 > 1e-6 && l1 > 1e-6 {
+                    let h0 = if side_x >= self.dock_xyz_m[0] { 0.0 } else { PI };
+                    skid_corridor_pivot_cross = skid_corridor_pivot_cross.max(
+                        skid_steer_pivot_max_cross_slope(
+                            [side_x, self.dock_xyz_m[1]],
+                            h0,
+                            h_vert,
+                            dem,
+                        ),
+                    );
+                }
+                if l1 > 1e-6 && l2 > 1e-6 {
+                    let h2 = if row_pt[0] >= side_x { 0.0 } else { PI };
+                    skid_corridor_pivot_cross = skid_corridor_pivot_cross.max(
+                        skid_steer_pivot_max_cross_slope(
+                            [side_x, row_pt[1]],
+                            h_vert,
+                            h2,
+                            dem,
+                        ),
+                    );
+                }
+                if skid_corridor_pivot_cross > (robot.max_cross_slope_pct as f64) + 1e-5 {
+                    saw_hazard = Some(SegmentHazard::SlopeExceeded {
+                        long_slope_pct: 0.0,
+                        max_long_slope_pct: robot.max_long_slope_pct,
+                        cross_slope_pct: skid_corridor_pivot_cross as f32,
+                        max_cross_slope_pct: robot.max_cross_slope_pct,
+                    });
+                    continue;
+                }
+            }
+
             let eval_res = if kind == 0 || self.has_dem {
                 let (pref_res, leg_a, leg_za) = if kind == 0 {
                     (
@@ -4695,7 +4780,7 @@ impl DockTransitCache {
                         let z_out = if fabs(row_pt[0] - p2_out_x) <= 1e-9 {
                             row_pt[2]
                         } else {
-                            grid.sample_elevation(p2_out_x, row_pt[1])
+                            sample_dem_z_matched(grid, p2_out_x, row_pt[1])
                         };
                         let combined = match pr {
                             Err(h) => Err(h),
@@ -4770,7 +4855,10 @@ impl DockTransitCache {
             };
 
             match eval_res {
-                Ok((acc, scrub)) => {
+                Ok((mut acc, scrub)) => {
+                    if skid_corridor_pivot_cross > acc.max_cross {
+                        acc.max_cross = skid_corridor_pivot_cross;
+                    }
                     let to_cost = TransitCost {
                         dist: acc.dist,
                         dur: acc.dur,
@@ -4947,6 +5035,9 @@ fn build_corridor_waypoints_xy_z(
         }
     }
 
+    if out.len() < 2 {
+        out.push(row_pt);
+    }
     fill_waypoint_z(&mut out, dock_xyz_m[2], row_pt[2], s_acc, dem);
     out
 }
@@ -4991,6 +5082,9 @@ pub(crate) fn materialize_headland_transit(
                     kf * ds,
                 ]);
             }
+        } else {
+            // Preserve a valid 2-point segment when dock coincides with row endpoint.
+            pts.push([row_pt[0], row_pt[1], 0.0]);
         }
         fill_waypoint_z(&mut pts, dock_xyz_m[2], row_pt[2], d, dem);
         pts

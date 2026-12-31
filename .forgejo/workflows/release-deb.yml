@@ -273,7 +273,6 @@ jobs:
           lockfile="${repo_dir}/incoming/.subpathplan-publish.lock"
 
           run_publish() {
-              imported=0
               for pkg in "sub-pathplan" "libsubpathplan${major}" "libsubpathplan-dev"; do
                   deb="${pkg}_${ver}_${arch}.deb"
                   existing="$(reprepro --waitforlock 30 -b "${repo_dir}" list "${dist}" "${pkg}")"
@@ -285,11 +284,8 @@ jobs:
                       continue
                   fi
                   reprepro --waitforlock 30 -b "${repo_dir}" includedeb "${dist}" "${stage}/${deb}"
-                  imported=1
               done
-              if [ "${imported}" -eq 1 ]; then
-                  reprepro --waitforlock 30 -b "${repo_dir}" export "${dist}"
-              fi
+              reprepro --waitforlock 30 -b "${repo_dir}" export "${dist}"
           }
 
           if command -v flock >/dev/null 2>&1; then

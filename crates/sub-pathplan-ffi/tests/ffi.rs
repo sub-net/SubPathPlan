@@ -9,7 +9,8 @@ use sub_pathplan::{
     SubPoint3D, SubPlannerConfig, SubRobotProfile, SubRowPolyline, SubSortieSummary,
     SUB_PATHPLAN_ERR_EMPTY_FIELD, SUB_PATHPLAN_ERR_HAZARD, SUB_PATHPLAN_ERR_INVALID_ARG,
     SUB_PATHPLAN_ERR_JSON, SUB_PATHPLAN_ERR_NULL_POINTER, SUB_PATHPLAN_ERR_ROW_EXCEEDS_BATTERY,
-    SUB_PATHPLAN_OK,
+    SUB_PATHPLAN_OK, SUB_PATHPLAN_STRATEGY_NAIVE_FISHTAIL_FAST,
+    SUB_PATHPLAN_STRATEGY_OPTIMIZED_FAST,
 };
 use sub_pathplan_core::{MissionInput, MissionPlan, PlannerConfig, RobotProfile, RowPolyline};
 
@@ -446,7 +447,10 @@ fn plan_json_roundtrip_and_error_cases() {
 }
 
 #[test]
-fn rejects_misaligned_pointers_and_supports_extended_config_fields() {
+fn rejects_misaligned_pointers_and_preserves_32_byte_config_abi() {
+    // Preserve exact 32-byte v0.4.0 ABI layout on libsub_pathplan.so.0.
+    assert_eq!(core::mem::size_of::<SubPlannerConfig>(), 32);
+
     let mut robot = SubRobotProfile::from(RobotProfile::default());
     let mut cfg = SubPlannerConfig::from(&PlannerConfig::default());
     let headland = sample_headland();
@@ -510,14 +514,9 @@ fn rejects_misaligned_pointers_and_supports_extended_config_fields() {
         );
         assert!(plan.is_null());
 
-        // Extended fast-preview config fields work cleanly through C structs.
+        // Fast-preview strategy codes work ABI-safely through the 32-byte SubPlannerConfig.
         assert_eq!(sub_pathplan_robot_profile_default(&mut robot), SUB_PATHPLAN_OK);
         assert_eq!(sub_pathplan_config_default(&mut cfg), SUB_PATHPLAN_OK);
-        cfg.arc_sample_step_m = 2.5;
-        cfg.turn_arc_max_step_rad = 1.0;
-        cfg.transit_sample_step_m = 50.0;
-        cfg.max_local_search_iters = 0;
-        cfg.max_seed_orders = 5;
 
         let rows: Vec<SubRowPolyline> = wps
             .iter()
@@ -531,23 +530,36 @@ fn rejects_misaligned_pointers_and_supports_extended_config_fields() {
                 _reserved: [0; 3],
             })
             .collect();
-        let rc = sub_pathplan_plan(
-            rows.as_ptr(),
-            rows.len(),
-            headland.as_ptr(),
-            headland.len(),
-            &dock,
-            &robot,
-            &cfg,
-            &mut plan,
-        );
-        assert_eq!(rc, SUB_PATHPLAN_OK, "fast config failed: {}", last_error_str());
-        assert!(!plan.is_null());
-        sub_pathplan_plan_free(plan);
-        plan = ptr::null_mut();
 
-        // Out-of-range transit_sample_step_m and turn_arc_max_step_rad are rejected.
-        cfg.transit_sample_step_m = 1e-6;
+        for strat in [
+            SUB_PATHPLAN_STRATEGY_OPTIMIZED_FAST,
+            SUB_PATHPLAN_STRATEGY_NAIVE_FISHTAIL_FAST,
+        ] {
+            cfg.strategy = strat;
+            let rc = sub_pathplan_plan(
+                rows.as_ptr(),
+                rows.len(),
+                headland.as_ptr(),
+                headland.len(),
+                &dock,
+                &robot,
+                &cfg,
+                &mut plan,
+            );
+            assert_eq!(
+                rc,
+                SUB_PATHPLAN_OK,
+                "fast strategy {strat} failed: {}",
+                last_error_str()
+            );
+            assert!(!plan.is_null());
+            sub_pathplan_plan_free(plan);
+            plan = ptr::null_mut();
+        }
+
+        // Out-of-range arc_sample_step_m and unknown strategy are rejected.
+        cfg.strategy = SUB_PATHPLAN_STRATEGY_OPTIMIZED_FAST;
+        cfg.arc_sample_step_m = 1e-4;
         assert_eq!(
             sub_pathplan_plan(
                 rows.as_ptr(),
@@ -563,8 +575,8 @@ fn rejects_misaligned_pointers_and_supports_extended_config_fields() {
         );
         assert!(plan.is_null());
 
-        cfg.transit_sample_step_m = 0.0;
-        cfg.turn_arc_max_step_rad = 2.0;
+        assert_eq!(sub_pathplan_config_default(&mut cfg), SUB_PATHPLAN_OK);
+        cfg.strategy = 4;
         assert_eq!(
             sub_pathplan_plan(
                 rows.as_ptr(),

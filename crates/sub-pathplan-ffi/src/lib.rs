@@ -37,6 +37,10 @@ pub const SUB_PATHPLAN_ERR_PANIC: i32 = -9;
 pub const SUB_PATHPLAN_STRATEGY_OPTIMIZED: u32 = 0;
 /// Baseline sequential adjacent row fishtail strategy.
 pub const SUB_PATHPLAN_STRATEGY_NAIVE_FISHTAIL: u32 = 1;
+/// Optimized strategy using the fast-preview preset (`PlannerConfig::with_fast_preview`).
+pub const SUB_PATHPLAN_STRATEGY_OPTIMIZED_FAST: u32 = 2;
+/// Baseline sequential fishtail strategy using the fast-preview preset.
+pub const SUB_PATHPLAN_STRATEGY_NAIVE_FISHTAIL_FAST: u32 = 3;
 
 const VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
 const EMPTY_CSTR: &[u8] = b"\0";
@@ -281,7 +285,7 @@ pub struct SubRowPolyline {
     pub _reserved: [u8; 3],
 }
 
-/// Planner configuration matching `SubPlannerConfig` in `sub_pathplan.h`.
+/// Planner configuration matching the 32-byte `SubPlannerConfig` in `sub_pathplan.h`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SubPlannerConfig {
@@ -290,12 +294,12 @@ pub struct SubPlannerConfig {
     pub reverse_penalty_factor: f32,
     pub headland_clearance_m: f32,
     pub arc_sample_step_m: f32,
-    pub turn_arc_max_step_rad: f32,
-    pub transit_sample_step_m: f32,
     pub max_local_search_iters: u32,
-    pub max_seed_orders: u32,
     pub strategy: u32,
+    pub _reserved: u32,
 }
+
+const _: () = assert!(size_of::<SubPlannerConfig>() == 32);
 
 impl From<&PlannerConfig> for SubPlannerConfig {
     fn from(cfg: &PlannerConfig) -> Self {
@@ -309,11 +313,9 @@ impl From<&PlannerConfig> for SubPlannerConfig {
             reverse_penalty_factor: cfg.reverse_penalty_factor,
             headland_clearance_m: cfg.headland_clearance_m,
             arc_sample_step_m: cfg.arc_sample_step_m,
-            turn_arc_max_step_rad: cfg.turn_arc_max_step_rad,
-            transit_sample_step_m: cfg.transit_sample_step_m,
             max_local_search_iters: cfg.max_local_search_iters,
-            max_seed_orders: cfg.max_seed_orders,
             strategy,
+            _reserved: 0,
         }
     }
 }
@@ -328,8 +330,6 @@ impl TryFrom<&SubPlannerConfig> for PlannerConfig {
             c.reverse_penalty_factor,
             c.headland_clearance_m,
             c.arc_sample_step_m,
-            c.turn_arc_max_step_rad,
-            c.transit_sample_step_m,
         ];
         if vals.iter().any(|v| !v.is_finite()) {
             return Err((
@@ -341,19 +341,22 @@ impl TryFrom<&SubPlannerConfig> for PlannerConfig {
             || c.turn_slope_factor < 0.0
             || c.reverse_penalty_factor < 1.0
             || c.headland_clearance_m < 0.0
-            || c.arc_sample_step_m < 0.05
-            || !(0.0..=1.0).contains(&c.turn_arc_max_step_rad)
-            || (c.transit_sample_step_m != 0.0
-                && !(0.25..=50.0).contains(&c.transit_sample_step_m))
+            || !(0.05..=20.0).contains(&c.arc_sample_step_m)
         {
             return Err((
                 SUB_PATHPLAN_ERR_INVALID_ARG,
                 "planner config parameter out of valid range".to_string(),
             ));
         }
-        let strategy = match c.strategy {
-            SUB_PATHPLAN_STRATEGY_OPTIMIZED => RoutingStrategy::Optimized,
-            SUB_PATHPLAN_STRATEGY_NAIVE_FISHTAIL => RoutingStrategy::NaiveSequentialFishtail,
+        let (strategy, fast_preview) = match c.strategy {
+            SUB_PATHPLAN_STRATEGY_OPTIMIZED => (RoutingStrategy::Optimized, false),
+            SUB_PATHPLAN_STRATEGY_NAIVE_FISHTAIL => {
+                (RoutingStrategy::NaiveSequentialFishtail, false)
+            }
+            SUB_PATHPLAN_STRATEGY_OPTIMIZED_FAST => (RoutingStrategy::Optimized, true),
+            SUB_PATHPLAN_STRATEGY_NAIVE_FISHTAIL_FAST => {
+                (RoutingStrategy::NaiveSequentialFishtail, true)
+            }
             other => {
                 return Err((
                     SUB_PATHPLAN_ERR_INVALID_ARG,
@@ -361,18 +364,20 @@ impl TryFrom<&SubPlannerConfig> for PlannerConfig {
                 ));
             }
         };
-        Ok(Self {
+        let cfg = Self {
             turn_scrub_wh_per_rad: c.turn_scrub_wh_per_rad,
             turn_slope_factor: c.turn_slope_factor,
             reverse_penalty_factor: c.reverse_penalty_factor,
             headland_clearance_m: c.headland_clearance_m,
             arc_sample_step_m: c.arc_sample_step_m,
-            turn_arc_max_step_rad: c.turn_arc_max_step_rad,
-            transit_sample_step_m: c.transit_sample_step_m,
             max_local_search_iters: c.max_local_search_iters,
-            max_seed_orders: c.max_seed_orders,
             strategy,
             ..Self::default()
+        };
+        Ok(if fast_preview {
+            cfg.with_fast_preview()
+        } else {
+            cfg
         })
     }
 }

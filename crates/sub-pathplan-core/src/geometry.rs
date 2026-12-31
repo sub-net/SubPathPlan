@@ -200,6 +200,7 @@ impl<'a> HeadlandChecker<'a> {
             return false;
         }
         let reach = r + min_clearance.max(0.0) - 1e-6;
+        let mut all_zero_hits: Vec<f64> = Vec::new();
         for i in 0..m {
             let a = ring[i];
             let b = ring[(i + 1) % m];
@@ -251,8 +252,6 @@ impl<'a> HeadlandChecker<'a> {
                 let inv_2a = 0.5 / len2;
                 let t1 = (-b_coeff - sd) * inv_2a;
                 let t2 = (-b_coeff + sd) * inv_2a;
-                let mut hit_offsets = [f64::NAN; 2];
-                let mut n_hits = 0usize;
                 for t in [t1, t2] {
                     if (-1e-9..=1.0 + 1e-9).contains(&t) {
                         let tc = t.clamp(0.0, 1.0);
@@ -263,34 +262,27 @@ impl<'a> HeadlandChecker<'a> {
                             if min_clearance > 1e-6 {
                                 return false;
                             }
-                            hit_offsets[n_hits] = off;
-                            n_hits += 1;
+                            all_zero_hits.push(off);
                         }
                     }
                 }
-                if n_hits > 0 {
-                    // At zero clearance, verify arc stays inside on both sides of any boundary touch.
-                    let abs_sweep = fabs(sweep);
-                    let dir = if sweep >= 0.0 { 1.0 } else { -1.0 };
-                    let mut pts = [0.0_f64; 4];
-                    let mut n_pts = 0usize;
-                    pts[n_pts] = 0.0;
-                    n_pts += 1;
-                    for &h in &hit_offsets[..n_hits] {
-                        pts[n_pts] = h;
-                        n_pts += 1;
-                    }
-                    pts[n_pts] = abs_sweep;
-                    n_pts += 1;
-                    pts[..n_pts].sort_by(|u, v| u.total_cmp(v));
-                    for w in pts[..n_pts].windows(2) {
-                        if w[1] - w[0] > 1e-9 {
-                            let mid_phi = phi0 + dir * 0.5 * (w[0] + w[1]);
-                            let mp = [cx + r * cos(mid_phi), cy + r * sin(mid_phi)];
-                            if signed_distance_to_polygon(mp, self.poly) < -1e-6 {
-                                return false;
-                            }
-                        }
+            }
+        }
+        if !all_zero_hits.is_empty() {
+            // At zero clearance, sort circle-edge intersection offsets globally across ALL
+            // polygon edges so narrow concave notches entered on edge A and exited on edge B
+            // are always split and tested at every sub-interval midpoint.
+            let abs_sweep = fabs(sweep);
+            let dir = if sweep >= 0.0 { 1.0 } else { -1.0 };
+            all_zero_hits.push(0.0);
+            all_zero_hits.push(abs_sweep);
+            all_zero_hits.sort_by(|u, v| u.total_cmp(v));
+            for w in all_zero_hits.windows(2) {
+                if w[1] - w[0] > 1e-9 {
+                    let mid_phi = phi0 + dir * 0.5 * (w[0] + w[1]);
+                    let mp = [cx + r * cos(mid_phi), cy + r * sin(mid_phi)];
+                    if signed_distance_to_polygon(mp, self.poly) < -1e-6 {
+                        return false;
                     }
                 }
             }

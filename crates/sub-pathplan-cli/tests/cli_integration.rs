@@ -461,6 +461,15 @@ fn simulate_energy_honors_robot_override_and_safety_margin() {
     let heavy_json: Value = serde_json::from_slice(&heavy_sim.stdout).expect("heavy sim JSON");
 
     let base_wh = base_json["total_energy_wh"].as_f64().unwrap();
+    let plan_json: Value =
+        serde_json::from_str(&fs::read_to_string(&plan_path).unwrap()).expect("plan JSON");
+    let planned_wh = plan_json["total_energy_wh"].as_f64().unwrap();
+    let rel_diff = (base_wh - planned_wh).abs() / planned_wh;
+    assert!(
+        rel_diff < 0.01,
+        "re-integrated base energy must match planned energy (incl. dock corridor scrub): planned={planned_wh:.3} Wh, sim={base_wh:.3} Wh"
+    );
+
     let heavy_wh = heavy_json["total_energy_wh"].as_f64().unwrap();
     assert!(
         heavy_wh > base_wh * 1.25,
@@ -469,6 +478,59 @@ fn simulate_energy_honors_robot_override_and_safety_margin() {
     assert!(
         heavy_json["min_soc_pct"].as_f64().unwrap() < base_json["min_soc_pct"].as_f64().unwrap(),
         "heavier robot must yield lower min_soc_pct"
+    );
+
+    // Verify skid-steer (R_min = 0) plan re-integration matches core including pivot angle + spin aux.
+    let skid_input_path = dir.join("skid_input.json");
+    let skid_plan_path = dir.join("skid_plan.json");
+    let emit_out = run_cli(&[
+        "plan",
+        "--preset",
+        "small-ramp",
+        "--emit-input",
+        "--output",
+        skid_input_path.to_str().unwrap(),
+    ]);
+    assert!(emit_out.status.success());
+    let mut skid_input: Value =
+        serde_json::from_str(&fs::read_to_string(&skid_input_path).unwrap()).unwrap();
+    skid_input["robot"]["min_turn_radius_m"] = serde_json::json!(0.0);
+    fs::write(&skid_input_path, serde_json::to_string(&skid_input).unwrap()).unwrap();
+    let skid_plan_out = run_cli(&[
+        "plan",
+        "--input",
+        skid_input_path.to_str().unwrap(),
+        "--output",
+        skid_plan_path.to_str().unwrap(),
+    ]);
+    assert!(
+        skid_plan_out.status.success(),
+        "skid-steer plan failed: {}",
+        String::from_utf8_lossy(&skid_plan_out.stderr)
+    );
+    let skid_sim_out = run_cli(&[
+        "simulate-energy",
+        "--input",
+        skid_input_path.to_str().unwrap(),
+        "--plan",
+        skid_plan_path.to_str().unwrap(),
+        "--format",
+        "json",
+    ]);
+    assert!(
+        skid_sim_out.status.success(),
+        "skid-steer simulate-energy failed: {}",
+        String::from_utf8_lossy(&skid_sim_out.stderr)
+    );
+    let skid_plan_json: Value =
+        serde_json::from_str(&fs::read_to_string(&skid_plan_path).unwrap()).unwrap();
+    let skid_sim_json: Value = serde_json::from_slice(&skid_sim_out.stdout).unwrap();
+    let skid_planned_wh = skid_plan_json["total_energy_wh"].as_f64().unwrap();
+    let skid_sim_wh = skid_sim_json["total_energy_wh"].as_f64().unwrap();
+    let skid_rel_diff = (skid_sim_wh - skid_planned_wh).abs() / skid_planned_wh;
+    assert!(
+        skid_rel_diff < 0.01,
+        "skid-steer re-integration must match planned energy (incl. pivot scrub & spin aux): planned={skid_planned_wh:.3} Wh, sim={skid_sim_wh:.3} Wh"
     );
 
     // Verify polyline simulation applies safety_margin identically to sub-pathplan-core.

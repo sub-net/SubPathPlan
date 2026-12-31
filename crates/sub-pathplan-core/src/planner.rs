@@ -3337,24 +3337,6 @@ pub(crate) fn plan_mission_in_with(
     let field_bbox = compute_field_bbox(rows);
     let usable_wh = robot.usable_battery_wh() as f64;
     let mut warnings: Vec<PlanWarning> = Vec::new();
-    if cfg.headland_clearance_m > 0.0 {
-        let mut min_inset = checker
-            .signed_distance([dock_xyz_m[0], dock_xyz_m[1]])
-            .max(0.0);
-        for row in rows {
-            if let (Some(first), Some(last)) = (row.waypoints.first(), row.waypoints.last()) {
-                min_inset = min_inset
-                    .min(checker.signed_distance([first[0], first[1]]).max(0.0))
-                    .min(checker.signed_distance([last[0], last[1]]).max(0.0));
-            }
-        }
-        if min_inset + 1e-6 < cfg.headland_clearance_m as f64 {
-            warnings.push(PlanWarning::HeadlandClearanceClamped {
-                requested_m: cfg.headland_clearance_m,
-                effective_m: min_inset as f32,
-            });
-        }
-    }
     ws.row_wps.clear();
     ws.tasks.clear();
     ws.tasks.reserve(rows.len());
@@ -3441,6 +3423,33 @@ pub(crate) fn plan_mission_in_with(
                 &mut ws.tasks,
                 &mut warnings,
             )?;
+        }
+    }
+
+    // Emit `HeadlandClearanceClamped` if the dock or ANY task endpoint (including newly created
+    // cross-aisle split endpoints) lies closer to the boundary than `cfg.headland_clearance_m`.
+    if cfg.headland_clearance_m > 0.0 {
+        let mut min_inset = checker
+            .signed_distance([dock_xyz_m[0], dock_xyz_m[1]])
+            .max(0.0);
+        for task in &ws.tasks {
+            min_inset = min_inset
+                .min(
+                    checker
+                        .signed_distance([task.fwd_entry.x_m, task.fwd_entry.y_m])
+                        .max(0.0),
+                )
+                .min(
+                    checker
+                        .signed_distance([task.fwd_exit.x_m, task.fwd_exit.y_m])
+                        .max(0.0),
+                );
+        }
+        if min_inset + 1e-6 < cfg.headland_clearance_m as f64 {
+            warnings.push(PlanWarning::HeadlandClearanceClamped {
+                requested_m: cfg.headland_clearance_m,
+                effective_m: min_inset as f32,
+            });
         }
     }
 
@@ -3615,16 +3624,23 @@ pub(crate) fn plan_mission_in_with(
     ))
 }
 
-/// Projects a 2D point onto a polyline with precomputed cumulative 2D arc lengths `cum_s`,
-/// returning `(closest_arc_s, min_distance_m)`.
-fn project_point_onto_polyline_2d(p: [f64; 2], poly: &[[f64; 3]], cum_s: &[f64]) -> (f64, f64) {
+/// Projects a 3D point onto a 3D polyline with precomputed cumulative 2D arc lengths `cum_s`,
+/// returning `(closest_arc_s, min_2d_distance_m, abs_dz_m)` at the closest horizontal point.
+fn project_point_onto_polyline_3d(
+    p: [f64; 3],
+    poly: &[[f64; 3]],
+    cum_s: &[f64],
+) -> (f64, f64, f64) {
     let mut best_d2 = f64::INFINITY;
     let mut best_s = 0.0;
+    let mut best_dz = 0.0;
     for (idx, win) in poly.windows(2).enumerate() {
         let ax = win[0][0];
         let ay = win[0][1];
+        let az = win[0][2];
         let vx = win[1][0] - ax;
         let vy = win[1][1] - ay;
+        let vz = win[1][2] - az;
         let len2 = vx * vx + vy * vy;
         let t = if len2 > 1e-18 {
             (((p[0] - ax) * vx + (p[1] - ay) * vy) / len2).clamp(0.0, 1.0)
@@ -3633,15 +3649,17 @@ fn project_point_onto_polyline_2d(p: [f64; 2], poly: &[[f64; 3]], cum_s: &[f64])
         };
         let qx = ax + t * vx;
         let qy = ay + t * vy;
+        let qz = az + t * vz;
         let dx = p[0] - qx;
         let dy = p[1] - qy;
         let d2 = dx * dx + dy * dy;
         if d2 < best_d2 {
             best_d2 = d2;
             best_s = cum_s[idx] + t * sqrt(len2);
+            best_dz = fabs(p[2] - qz);
         }
     }
-    (best_s, sqrt(best_d2))
+    (best_s, sqrt(best_d2), best_dz)
 }
 
 /// Computes cumulative absolute heading change (`rad`) along a polyline, skipping cusp reversals
@@ -3671,17 +3689,19 @@ fn polyline_total_turn_angle(wps: &[[f64; 3]], allow_cusps: bool) -> f64 {
     total
 }
 
-/// Independently re-integrates a fishtail K-turn polyline (detecting reverse edges across cusps)
-/// against `dem` and `robot`, returning `(dist_m, energy_wh, max_long_pct, max_cross_pct)`.
+/// Independently re-integrates a fishtail K-turn polyline (detecting reverse edges both on
+/// reverse-first exits relative to `prev_row_h` and across internal cusps) against `dem` and
+/// `robot`, returning `(dist_m, energy_wh, max_long_pct, max_cross_pct)`.
 fn reintegrate_fishtail_turn(
     wps: &[[f64; 3]],
+    prev_row_h: Option<f64>,
     robot: &RobotProfile,
     cfg: &PlannerConfig,
 ) -> Result<(f64, f64, f64, f64), crate::types::SegmentHazard> {
     let rev_pen = (cfg.reverse_penalty_factor as f64).max(1.0);
     let dem = cfg.dem.as_ref();
     let mut is_rev = false;
-    let mut prev_dir: Option<[f64; 2]> = None;
+    let mut prev_dir: Option<[f64; 2]> = prev_row_h.map(|h| [cos(h), sin(h)]);
     let mut tot_dist = 0.0;
     let mut tot_wh = 0.0;
     let mut rev_dist = 0.0;
@@ -3749,7 +3769,9 @@ pub fn validate_mission(
 ) -> ValidationReport {
     let mut violations = Vec::new();
 
+    let mut input_ok = true;
     if let Err(e) = robot.validate() {
+        input_ok = false;
         violations.push(ValidationViolation {
             code: String::from("INVALID_ROBOT"),
             sortie_index: None,
@@ -3759,6 +3781,7 @@ pub fn validate_mission(
         });
     }
     if let Err(e) = validate_config(cfg) {
+        input_ok = false;
         violations.push(ValidationViolation {
             code: String::from("INVALID_CONFIG"),
             sortie_index: None,
@@ -3768,6 +3791,7 @@ pub fn validate_mission(
         });
     }
     if let Err(e) = validate_headland_polygon(headland_boundary) {
+        input_ok = false;
         violations.push(ValidationViolation {
             code: String::from("INVALID_HEADLAND"),
             sortie_index: None,
@@ -3775,6 +3799,52 @@ pub fn validate_mission(
             row_id: None,
             message: format!("{e}"),
         });
+    }
+    if dock_xyz_m.iter().any(|v| !v.is_finite()) {
+        input_ok = false;
+        violations.push(ValidationViolation {
+            code: String::from("INVALID_DOCK"),
+            sortie_index: None,
+            segment_index: None,
+            row_id: None,
+            message: String::from("dock_xyz_m contains non-finite coordinate"),
+        });
+    }
+    for row in rows {
+        if row.passes_required != 1 && row.passes_required != 2 {
+            input_ok = false;
+            violations.push(ValidationViolation {
+                code: String::from("INVALID_ROW"),
+                sortie_index: None,
+                segment_index: None,
+                row_id: Some(row.row_id),
+                message: format!(
+                    "row {} passes_required={} must be 1 or 2",
+                    row.row_id, row.passes_required
+                ),
+            });
+        }
+        if row.waypoints.len() < 2
+            || row
+                .waypoints
+                .iter()
+                .any(|wp| wp.iter().any(|v| !v.is_finite()))
+        {
+            input_ok = false;
+            violations.push(ValidationViolation {
+                code: String::from("INVALID_ROW"),
+                sortie_index: None,
+                segment_index: None,
+                row_id: Some(row.row_id),
+                message: format!("row {} has invalid or non-finite waypoints", row.row_id),
+            });
+        }
+    }
+    if !input_ok {
+        return ValidationReport {
+            is_valid: false,
+            violations,
+        };
     }
     if plan.sorties.is_empty() && !rows.is_empty() {
         violations.push(ValidationViolation {
@@ -4001,17 +4071,21 @@ pub fn validate_mission(
                                         ),
                                     });
                                 } else if rr.wps.len() >= 2 {
-                                    let mut max_dev = 0.0_f64;
+                                    let mut max_dev_xy = 0.0_f64;
+                                    let mut max_dev_z = 0.0_f64;
                                     let mut s_first = 0.0;
                                     let mut s_last = 0.0;
                                     for (k, &wp) in seg.waypoints.iter().enumerate() {
-                                        let (s_proj, d_proj) = project_point_onto_polyline_2d(
-                                            [wp[0], wp[1]],
+                                        let (s_proj, d_xy, d_z) = project_point_onto_polyline_3d(
+                                            wp,
                                             &rr.wps,
                                             &rr.cum_s,
                                         );
-                                        if d_proj > max_dev {
-                                            max_dev = d_proj;
+                                        if d_xy > max_dev_xy {
+                                            max_dev_xy = d_xy;
+                                        }
+                                        if d_z > max_dev_z {
+                                            max_dev_z = d_z;
                                         }
                                         if k == 0 {
                                             s_first = s_proj;
@@ -4020,24 +4094,52 @@ pub fn validate_mission(
                                             s_last = s_proj;
                                         }
                                     }
-                                    if max_dev > 0.05 {
-                                        violations.push(ValidationViolation {
-                                            code: String::from("ROW_GEOMETRY_MISMATCH"),
-                                            sortie_index: Some(sortie.sortie_index),
-                                            segment_index: Some(seg_idx),
-                                            row_id: Some(rid),
-                                            message: format!(
-                                                "row scan deviates {:.3} m from input row polyline",
-                                                max_dev
-                                            ),
-                                        });
+                                    let mut seg_horiz_len = 0.0_f64;
+                                    for win in seg.waypoints.windows(2) {
+                                        seg_horiz_len +=
+                                            dist_2d([win[0][0], win[0][1]], [win[1][0], win[1][1]]);
+                                        let mid = [
+                                            0.5 * (win[0][0] + win[1][0]),
+                                            0.5 * (win[0][1] + win[1][1]),
+                                            0.5 * (win[0][2] + win[1][2]),
+                                        ];
+                                        let (_, d_xy, d_z) = project_point_onto_polyline_3d(
+                                            mid,
+                                            &rr.wps,
+                                            &rr.cum_s,
+                                        );
+                                        if d_xy > max_dev_xy {
+                                            max_dev_xy = d_xy;
+                                        }
+                                        if d_z > max_dev_z {
+                                            max_dev_z = d_z;
+                                        }
                                     }
                                     let (s_lo, s_hi) = if s_first <= s_last {
                                         (s_first, s_last)
                                     } else {
                                         (s_last, s_first)
                                     };
-                                    rr.pass_intervals[(pass_idx - 1) as usize].push((s_lo, s_hi));
+                                    let span_s = s_hi - s_lo;
+                                    let len_err = fabs(seg_horiz_len - span_s);
+                                    if max_dev_xy > 0.05
+                                        || max_dev_z > 0.05
+                                        || len_err > 0.05 * span_s.max(1.0)
+                                    {
+                                        violations.push(ValidationViolation {
+                                            code: String::from("ROW_GEOMETRY_MISMATCH"),
+                                            sortie_index: Some(sortie.sortie_index),
+                                            segment_index: Some(seg_idx),
+                                            row_id: Some(rid),
+                                            message: format!(
+                                                "row scan deviates from reference row (xy={max_dev_xy:.3} m, z={max_dev_z:.3} m, len_err={len_err:.3} m)"
+                                            ),
+                                        });
+                                    }
+                                    if (pass_idx as usize) <= rr.pass_intervals.len() {
+                                        rr.pass_intervals[(pass_idx - 1) as usize]
+                                            .push((s_lo, s_hi));
+                                    }
                                 }
                             } else {
                                 violations.push(ValidationViolation {
@@ -4085,6 +4187,38 @@ pub fn validate_mission(
                                     curv, max_curv_limit
                                 ),
                             });
+                        }
+                    } else if dem.is_some() {
+                        // Skid-steer sharp corridor corner pivot cross-slope check.
+                        let mut prev_h: Option<f64> = None;
+                        for win in seg.waypoints.windows(2) {
+                            if dist_2d([win[0][0], win[0][1]], [win[1][0], win[1][1]]) <= 1e-6 {
+                                continue;
+                            }
+                            let cur_h = heading_2d([win[0][0], win[0][1]], [win[1][0], win[1][1]]);
+                            if let Some(ph) = prev_h {
+                                if fabs(angle_diff(cur_h, ph)) > 1e-3 {
+                                    let piv = skid_steer_pivot_max_cross_slope(
+                                        [win[0][0], win[0][1]],
+                                        ph,
+                                        cur_h,
+                                        dem,
+                                    );
+                                    if piv > (robot.max_cross_slope_pct as f64) + 1e-2 {
+                                        violations.push(ValidationViolation {
+                                            code: String::from("SLOPE_EXCEEDED"),
+                                            sortie_index: Some(sortie.sortie_index),
+                                            segment_index: Some(seg_idx),
+                                            row_id: seg.row_id,
+                                            message: format!(
+                                                "skid-steer transit corner pivot cross-slope {:.2}% exceeds limit {:.2}%",
+                                                piv, robot.max_cross_slope_pct
+                                            ),
+                                        });
+                                    }
+                                }
+                            }
+                            prev_h = Some(cur_h);
                         }
                     }
                     match evaluate_polyline_both_dirs(
@@ -4238,7 +4372,7 @@ pub fn validate_mission(
 
                     // Independent turn slope & energy re-integration.
                     if seg.turn_kind == TurnKind::FishtailKTurn {
-                        match reintegrate_fishtail_turn(&seg.waypoints, robot, cfg) {
+                        match reintegrate_fishtail_turn(&seg.waypoints, prev_row_h, robot, cfg) {
                             Ok((re_dist, re_wh, _, _)) => {
                                 re_sortie_wh += re_wh;
                                 if fabs(re_dist - seg.distance_m as f64) > 0.05 * re_dist.max(1.0) {

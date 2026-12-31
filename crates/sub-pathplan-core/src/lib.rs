@@ -1403,7 +1403,7 @@ mod tests {
 
     #[test]
     fn dock_corridor_fillet_curvature_and_prefix_materialization_parity() {
-        // 1. Astra's localized 2 m ridge at y=6 m on a 12 m field: corridor transit must NOT step
+        // 1. Localized 2 m ridge at y=6 m on a 12 m field: corridor transit must NOT step
         // over the 2 m ridge and pass with a hazardous emitted trajectory.
         let cols = 30usize;
         let rows_g = 30usize;
@@ -1622,5 +1622,217 @@ mod tests {
         )
         .expect("par no-DEM plan");
         assert_eq!(seq, par, "parallel and sequential no-DEM plans must be bit-identical");
+    }
+
+    #[test]
+    fn validate_mission_handles_invalid_passes_and_dem_without_panic_and_rejects_shortcut() {
+        let headland = vec![[-10.0, -10.0], [30.0, -10.0], [30.0, 30.0], [-10.0, 30.0]];
+        let dock = [-5.0, -5.0, 0.0];
+        let robot = RobotProfile::default();
+        let cfg = PlannerConfig::default();
+
+        // 1. passes_required = 3 must return invalid report without panicking on [Vec; 2].
+        let bad_pass_rows = vec![RowPolyline {
+            row_id: 1,
+            waypoints: vec![[0.0, 0.0, 0.0], [0.0, 20.0, 0.0]],
+            width_m: 3.0,
+            passes_required: 3,
+        }];
+        let empty_plan = MissionPlan {
+            sorties: Vec::new(),
+            total_distance_m: 0.0,
+            productive_distance_m: 0.0,
+            headland_distance_m: 0.0,
+            total_energy_wh: 0.0,
+            total_duration_s: 0.0,
+            field_efficiency_pct: 0.0,
+            warnings: Vec::new(),
+        };
+        let r_pass = validate_mission(&bad_pass_rows, &headland, dock, &robot, &cfg, &empty_plan);
+        assert!(!r_pass.is_valid);
+        assert!(r_pass.violations.iter().any(|v| v.code == "INVALID_ROW"));
+
+        // 2. Invalid DEM (truncated elevations vec) must NOT panic when validate_mission runs.
+        let good_rows = vec![RowPolyline {
+            row_id: 1,
+            waypoints: vec![[0.0, 0.0, 0.0], [0.0, 10.0, 0.0], [10.0, 10.0, 0.0]],
+            width_m: 3.0,
+            passes_required: 1,
+        }];
+        let bad_dem_cfg = PlannerConfig {
+            dem: Some(DemGrid {
+                origin_east_m: 0.0,
+                origin_north_m: 0.0,
+                cell_size_m: 1.0,
+                cols: 5,
+                rows: 5,
+                elevations_m: vec![0.0; 3], // invalid: len 3 != 25
+            }),
+            ..PlannerConfig::default()
+        };
+        let r_dem = validate_mission(&good_rows, &headland, dock, &robot, &bad_dem_cfg, &empty_plan);
+        assert!(!r_dem.is_valid);
+        assert!(r_dem.violations.iter().any(|v| v.code == "INVALID_CONFIG"));
+
+        // 3. L-shaped row shortcut (diagonal [0,0]->[10,10] skipping corner [0,10]) rejected!
+        let mut plan = plan_mission(&good_rows, &headland, dock, &robot, &cfg).expect("L-row plan");
+        assert!(validate_mission(&good_rows, &headland, dock, &robot, &cfg, &plan).is_valid);
+        let row_seg = plan.sorties[0]
+            .segments
+            .iter_mut()
+            .find(|s| s.kind == SegmentKind::RowScan)
+            .expect("row segment");
+        row_seg.waypoints = vec![[0.0, 0.0, 0.0], [10.0, 10.0, 0.0]];
+        let r_short = validate_mission(&good_rows, &headland, dock, &robot, &cfg, &plan);
+        assert!(!r_short.is_valid);
+        assert!(r_short
+            .violations
+            .iter()
+            .any(|v| v.code == "ROW_GEOMETRY_MISMATCH"));
+
+        // 4. Flat-Z substitution on a sloped row rejected by 3D Z correspondence check.
+        let sloped_rows = vec![RowPolyline {
+            row_id: 1,
+            waypoints: vec![[0.0, 0.0, 0.0], [0.0, 20.0, 2.0]],
+            width_m: 3.0,
+            passes_required: 1,
+        }];
+        let mut sloped_plan =
+            plan_mission(&sloped_rows, &headland, dock, &robot, &cfg).expect("sloped plan");
+        let s_seg = sloped_plan.sorties[0]
+            .segments
+            .iter_mut()
+            .find(|s| s.kind == SegmentKind::RowScan)
+            .expect("row seg");
+        s_seg.waypoints[1][2] = 0.0; // flattened Z!
+        let r_z = validate_mission(&sloped_rows, &headland, dock, &robot, &cfg, &sloped_plan);
+        assert!(!r_z.is_valid);
+        assert!(r_z
+            .violations
+            .iter()
+            .any(|v| v.code == "ROW_GEOMETRY_MISMATCH"));
+    }
+
+    #[test]
+    fn zero_distance_dock_transit_passes_validate_mission() {
+        let headland = vec![[-10.0, -10.0], [20.0, -10.0], [20.0, 30.0], [-10.0, 30.0]];
+        let rows = vec![RowPolyline {
+            row_id: 1,
+            waypoints: vec![[0.0, 0.0, 0.0], [0.0, 20.0, 0.0]],
+            width_m: 3.0,
+            passes_required: 1,
+        }];
+        // Dock coincides exactly with row 1 start endpoint [0, 0, 0].
+        let dock = [0.0, 0.0, 0.0];
+        let robot = RobotProfile::default();
+        let cfg = PlannerConfig::default();
+        let plan = plan_mission(&rows, &headland, dock, &robot, &cfg).expect("plan succeeds");
+        let rep = validate_mission(&rows, &headland, dock, &robot, &cfg, &plan);
+        assert!(
+            rep.is_valid,
+            "coincident dock == row[0] must validate cleanly: {:?}",
+            rep.violations
+        );
+    }
+
+    #[test]
+    fn zero_clearance_arc_inside_catches_two_edge_concave_notch() {
+        // Polygon with a narrow vertical notch on the right edge:
+        // arc centered at (0, 0) with r = 2 sweeps from -pi/3 to +pi/3, crossing into the
+        // notch through its bottom edge (y = -0.2) and re-entering through its top edge (y = 0.2),
+        // while start, end, and midpoint at (2, 0) — wait: put the notch slightly off-center
+        // at y in [0.1, 0.4] so start (-pi/3), midpoint (0), and end (+pi/3) are ALL inside!
+        let poly = vec![
+            [-5.0, -5.0],
+            [5.0, -5.0],
+            [5.0, 0.1],
+            [1.5, 0.1],
+            [1.5, 0.4],
+            [5.0, 0.4],
+            [5.0, 5.0],
+            [-5.0, 5.0],
+        ];
+        let checker = crate::geometry::HeadlandChecker::new(&poly);
+        assert!(
+            !checker.arc_inside(0.0, 0.0, 2.0, -1.0, 2.0, 0.0),
+            "arc entering narrow notch on edge A (y=0.1) and exiting on edge B (y=0.4) must fail zero-clearance containment"
+        );
+    }
+
+    #[test]
+    fn high_altitude_dem_1000m_slope_and_prefix_parity() {
+        // Flat 1000 m DEM over a small field; dock at 1000.0 m, row 1 start at 1000.30001 m over
+        // 1 m horizontal -> true 30.001% grade must be rejected even with DEM attached!
+        let dem = DemGrid {
+            origin_east_m: -10.0,
+            origin_north_m: -10.0,
+            cell_size_m: 2.0,
+            cols: 20,
+            rows: 20,
+            elevations_m: vec![1000.0_f32; 400],
+        };
+        let headland = vec![[-8.0, -8.0], [20.0, -8.0], [20.0, 20.0], [-8.0, 20.0]];
+        let rows_steep = vec![RowPolyline {
+            row_id: 1,
+            waypoints: vec![[1.0, 0.0, 1000.30001], [1.0, 10.0, 1000.30001]],
+            width_m: 3.0,
+            passes_required: 1,
+        }];
+        let robot = RobotProfile {
+            max_long_slope_pct: 30.0,
+            ..RobotProfile::default()
+        };
+        let cfg_no_sample = PlannerConfig {
+            dem: Some(dem.clone()),
+            sample_z_from_dem: false,
+            ..PlannerConfig::default()
+        };
+        let res = plan_mission(
+            &rows_steep,
+            &headland,
+            [0.0, 0.0, 1000.0],
+            &robot,
+            &cfg_no_sample,
+        );
+        assert!(
+            matches!(
+                res,
+                Err(PlanError::HazardDetected {
+                    hazard: SegmentHazard::SlopeExceeded { .. },
+                    ..
+                })
+            ),
+            "high-altitude 1000 m DEM transit 30.001% grade must be rejected, got {res:?}"
+        );
+
+        // Safe 1000 m sloped DEM plan validates cleanly with exact prefix/materialization parity.
+        let mut elev = vec![1000.0_f32; 400];
+        for r in 0..20 {
+            for c in 0..20 {
+                elev[r * 20 + c] = 1000.0 + 0.10 * ((r * 2) as f32);
+            }
+        }
+        let sloped_dem = DemGrid {
+            origin_east_m: -10.0,
+            origin_north_m: -10.0,
+            cell_size_m: 2.0,
+            cols: 20,
+            rows: 20,
+            elevations_m: elev,
+        };
+        let rows_ok = vec![RowPolyline {
+            row_id: 1,
+            waypoints: vec![[0.0, 0.0, 1001.0], [0.0, 12.0, 1002.2]],
+            width_m: 3.0,
+            passes_required: 1,
+        }];
+        let cfg_ok = PlannerConfig {
+            dem: Some(sloped_dem),
+            ..PlannerConfig::default()
+        };
+        let plan = plan_mission(&rows_ok, &headland, [-5.0, -5.0, 1000.5], &robot, &cfg_ok)
+            .expect("1000 m sloped DEM plan succeeds");
+        let rep = validate_mission(&rows_ok, &headland, [-5.0, -5.0, 1000.5], &robot, &cfg_ok, &plan);
+        assert!(rep.is_valid, "1000 m DEM violations: {:?}", rep.violations);
     }
 }

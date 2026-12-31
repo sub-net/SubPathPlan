@@ -35,6 +35,8 @@ extern "C" {
 /* Routing strategy identifiers for SubPlannerConfig.strategy. */
 #define SUB_PATHPLAN_STRATEGY_OPTIMIZED 0U
 #define SUB_PATHPLAN_STRATEGY_NAIVE_FISHTAIL 1U
+#define SUB_PATHPLAN_STRATEGY_OPTIMIZED_FAST 2U
+#define SUB_PATHPLAN_STRATEGY_NAIVE_FISHTAIL_FAST 3U
 
 /*
  * Global C99 pointer and memory preconditions:
@@ -97,11 +99,12 @@ typedef struct SubRowPolyline {
 } SubRowPolyline;
 
 /*
- * Solver configuration for headland turns and routing optimization.
- * Zero-initialized optional step/order fields select the exact solver defaults:
- * - turn_arc_max_step_rad: 0.0 = exact default (0.30 rad); else in (0.0, 1.0].
- * - transit_sample_step_m: 0.0 = exact default; else in [0.25, 50.0].
- * - max_seed_orders: 0 = evaluate all seed orders.
+ * Solver configuration for headland turns and routing optimization (32-byte ABI).
+ * Select fast-preview mode via SUB_PATHPLAN_STRATEGY_OPTIMIZED_FAST or
+ * SUB_PATHPLAN_STRATEGY_NAIVE_FISHTAIL_FAST in `strategy`. Fine-grained
+ * `turn_arc_max_step_rad`, `transit_sample_step_m`, and `max_seed_orders`
+ * customization (as well as DEM grids and cross-aisles) is available via
+ * sub_pathplan_plan_json().
  */
 typedef struct SubPlannerConfig {
     float turn_scrub_wh_per_rad;
@@ -109,11 +112,9 @@ typedef struct SubPlannerConfig {
     float reverse_penalty_factor;
     float headland_clearance_m;
     float arc_sample_step_m;
-    float turn_arc_max_step_rad;
-    float transit_sample_step_m;
     uint32_t max_local_search_iters;
-    uint32_t max_seed_orders;
     uint32_t strategy;
+    uint32_t _reserved;
 } SubPlannerConfig;
 
 /* Mission-level summary metrics extracted from a SubMissionPlan handle. */

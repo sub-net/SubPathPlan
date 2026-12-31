@@ -1055,9 +1055,35 @@ fn polyline_turn_angle_rad(wps: &[[f64; 3]], allow_cusps: bool) -> f64 {
     total
 }
 
+const MAX_SUBDIV_PER_EDGE: usize = 100_000;
+const SKID_STEER_SPIN_RATE_RAD_S: f64 = 0.8;
+
+fn first_heading_rad(wps: &[[f64; 3]]) -> Option<f64> {
+    for win in wps.windows(2) {
+        let dx = win[1][0] - win[0][0];
+        let dy = win[1][1] - win[0][1];
+        if dx * dx + dy * dy > 1e-18 {
+            return Some(dy.atan2(dx));
+        }
+    }
+    None
+}
+
+fn last_heading_rad(wps: &[[f64; 3]]) -> Option<f64> {
+    for win in wps.windows(2).rev() {
+        let dx = win[1][0] - win[0][0];
+        let dy = win[1][1] - win[0][1];
+        if dx * dx + dy * dy > 1e-18 {
+            return Some(dy.atan2(dx));
+        }
+    }
+    None
+}
+
 /// Independently re-integrates a [`MissionPlan`] from its waypoints against the active
 /// [`RobotProfile`] and [`PlannerConfig`] so `--robot` overrides recompute traction,
-/// auxiliary, headland scrub, slope hazard checks, and `safety_margin`-adjusted SoC.
+/// auxiliary, headland/corridor scrub, skid-steer spin aux, slope hazards, and
+/// `safety_margin`-adjusted SoC.
 fn reintegrate_plan_energy(
     plan: &MissionPlan,
     robot: &RobotProfile,
@@ -1082,8 +1108,19 @@ fn reintegrate_plan_energy(
                 | SegmentKind::TransitToDock => robot.headland_speed_m_s,
             };
             let is_fishtail = seg.turn_kind == TurnKind::FishtailKTurn;
+            let prev_seg_heading = if seg_idx > 0 {
+                last_heading_rad(&sortie.segments[seg_idx - 1].waypoints)
+            } else {
+                None
+            };
+            let next_seg_heading = sortie
+                .segments
+                .get(seg_idx + 1)
+                .and_then(|next| first_heading_rad(&next.waypoints));
+
             let mut is_rev = false;
-            let mut prev_dir: Option<[f64; 2]> = None;
+            let mut prev_dir: Option<[f64; 2]> =
+                prev_seg_heading.map(|h| [h.cos(), h.sin()]);
 
             let mut seg_dist = 0.0_f64;
             let mut seg_dur = 0.0_f64;
@@ -1117,11 +1154,15 @@ fn reintegrate_plan_energy(
                     base_speed
                 };
 
-                // Match core's DEM-cell subdivision on sparse row edges when a DEM is attached.
+                // Match core's DEM-cell subdivision and endpoint-offset elevation integration
+                // on sparse row edges when a DEM is attached.
                 let sub_steps = if seg.kind == SegmentKind::RowScan {
                     if let Some(grid) = dem {
                         if horiz > grid.cell_size_m {
-                            (horiz / grid.cell_size_m).ceil().clamp(1.0, 2048.0) as usize
+                            (horiz / grid.cell_size_m.max(0.05))
+                                .ceil()
+                                .clamp(1.0, MAX_SUBDIV_PER_EDGE as f64)
+                                as usize
                         } else {
                             1
                         }
@@ -1130,6 +1171,16 @@ fn reintegrate_plan_energy(
                     }
                 } else {
                     1
+                };
+
+                let endpoint_offsets = if sub_steps > 1 {
+                    dem.map(|grid| {
+                        let off0 = p0[2] - grid.sample_elevation(p0[0], p0[1]);
+                        let off1 = p1[2] - grid.sample_elevation(p1[0], p1[1]);
+                        (off0, off1)
+                    })
+                } else {
+                    None
                 };
 
                 for s in 0..sub_steps {
@@ -1142,8 +1193,8 @@ fn reintegrate_plan_energy(
                         let y = p0[1] + dy * t0;
                         let z = if s == 0 {
                             p0[2]
-                        } else if let Some(grid) = dem {
-                            grid.sample_elevation(x, y)
+                        } else if let (Some(grid), Some((off0, off1))) = (dem, endpoint_offsets) {
+                            grid.sample_elevation(x, y) + off0 + (off1 - off0) * t0
                         } else {
                             p0[2] + (p1[2] - p0[2]) * t0
                         };
@@ -1156,8 +1207,8 @@ fn reintegrate_plan_energy(
                         let y = p0[1] + dy * t1;
                         let z = if s + 1 == sub_steps {
                             p1[2]
-                        } else if let Some(grid) = dem {
-                            grid.sample_elevation(x, y)
+                        } else if let (Some(grid), Some((off0, off1))) = (dem, endpoint_offsets) {
+                            grid.sample_elevation(x, y) + off0 + (off1 - off0) * t1
                         } else {
                             p0[2] + (p1[2] - p0[2]) * t1
                         };
@@ -1203,17 +1254,37 @@ fn reintegrate_plan_energy(
                 }
             }
 
-            if seg.kind == SegmentKind::HeadlandTurn {
-                let mut turn_ang = polyline_turn_angle_rad(&seg.waypoints, is_fishtail);
-                if seg.turn_kind == TurnKind::SkidSteer && turn_ang < 1e-6 {
-                    turn_ang = PI;
+            let worst_slope = max_long.max(max_cross);
+            match seg.kind {
+                SegmentKind::HeadlandTurn => {
+                    let turn_ang = if seg.turn_kind == TurnKind::SkidSteer {
+                        reconstruct_skid_steer_turn_angle(
+                            &seg.waypoints,
+                            seg_dist,
+                            prev_seg_heading,
+                            next_seg_heading,
+                        )
+                    } else {
+                        polyline_turn_angle_rad(&seg.waypoints, is_fishtail)
+                    };
+                    seg_wh += k_turn * turn_ang.abs() * (1.0 + k_slope * worst_slope / 100.0);
+                    if seg.turn_kind == TurnKind::SkidSteer {
+                        let spin_dur = turn_ang.abs() / SKID_STEER_SPIN_RATE_RAD_S;
+                        seg_dur += spin_dur;
+                        seg_wh += f64::from(robot.aux_power_w) * spin_dur / 3600.0;
+                    } else if is_fishtail && rev_dist > 1e-6 {
+                        seg_dur += 3.0;
+                        seg_wh += f64::from(robot.aux_power_w) * 3.0 / 3600.0;
+                    }
                 }
-                let worst_slope = max_long.max(max_cross);
-                seg_wh += k_turn * turn_ang.abs() * (1.0 + k_slope * worst_slope / 100.0);
-                if is_fishtail && rev_dist > 1e-6 {
-                    seg_dur += 3.0;
-                    seg_wh += f64::from(robot.aux_power_w) * 3.0 / 3600.0;
+                SegmentKind::TransitFromDock | SegmentKind::TransitToDock => {
+                    let bend_ang = polyline_turn_angle_rad(&seg.waypoints, false);
+                    if bend_ang > 1e-6 {
+                        seg_wh +=
+                            k_turn * bend_ang * (1.0 + k_slope * worst_slope / 100.0);
+                    }
                 }
+                SegmentKind::RowScan => {}
             }
 
             cum_dist += seg_dist;
@@ -1244,6 +1315,30 @@ fn reintegrate_plan_energy(
     }
 
     Ok(samples)
+}
+
+fn reconstruct_skid_steer_turn_angle(
+    wps: &[[f64; 3]],
+    seg_dist: f64,
+    exit_heading: Option<f64>,
+    entry_heading: Option<f64>,
+) -> f64 {
+    let interior_ang = polyline_turn_angle_rad(wps, false);
+    if let (Some(h_exit), Some(h_entry)) = (exit_heading, entry_heading) {
+        if seg_dist > 1e-6 {
+            if let (Some(h_start), Some(h_end)) = (first_heading_rad(wps), last_heading_rad(wps)) {
+                return wrap_angle_rad(h_start - h_exit).abs()
+                    + interior_ang
+                    + wrap_angle_rad(h_entry - h_end).abs();
+            }
+        }
+        return wrap_angle_rad(h_entry - h_exit).abs();
+    }
+    if interior_ang > 1e-6 {
+        interior_ang
+    } else {
+        PI
+    }
 }
 
 fn summarize_energy_samples(
