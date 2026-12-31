@@ -622,6 +622,140 @@ fn bench_custom_rows_and_parallel_batch_throughput() {
 }
 
 #[test]
+fn simulate_energy_rejects_malformed_dem_and_skid_steer_pivot_hazard() {
+    let dir = TempDir::new("sim-dem-and-skid-hazard");
+    let input_path = dir.join("input.json");
+    let plan_path = dir.join("plan.json");
+    let bad_dem_input_path = dir.join("bad_dem_input.json");
+    let skid_dem_input_path = dir.join("skid_dem_input.json");
+    let skid_plan_path = dir.join("skid_plan.json");
+    let strict_robot_path = dir.join("strict_robot.json");
+
+    let emit_out = run_cli(&[
+        "plan",
+        "--preset",
+        "small-ramp",
+        "--emit-input",
+        "--output",
+        input_path.to_str().unwrap(),
+    ]);
+    assert!(emit_out.status.success());
+
+    let plan_out = run_cli(&[
+        "plan",
+        "--input",
+        input_path.to_str().unwrap(),
+        "--output",
+        plan_path.to_str().unwrap(),
+    ]);
+    assert!(plan_out.status.success());
+
+    // 1. Malformed DEM (elevations_m length != rows * cols) must fail cleanly (no panic).
+    let mut bad_input: Value =
+        serde_json::from_str(&fs::read_to_string(&input_path).unwrap()).unwrap();
+    bad_input["config"]["dem"] = serde_json::json!({
+        "origin_east_m": 0.0,
+        "origin_north_m": 0.0,
+        "cell_size_m": 5.0,
+        "cols": 3,
+        "rows": 3,
+        "elevations_m": [0.0, 1.0]
+    });
+    fs::write(
+        &bad_dem_input_path,
+        serde_json::to_string(&bad_input).unwrap(),
+    )
+    .unwrap();
+
+    let bad_sim = run_cli(&[
+        "simulate-energy",
+        "--input",
+        bad_dem_input_path.to_str().unwrap(),
+        "--plan",
+        plan_path.to_str().unwrap(),
+    ]);
+    assert_eq!(bad_sim.status.code(), Some(1));
+    let stderr_str = String::from_utf8_lossy(&bad_sim.stderr);
+    assert!(
+        stderr_str.contains("DEM"),
+        "expected clean DEM validation error, got: {stderr_str}"
+    );
+
+    // 2. Skid-steer pivot cross-slope hazard: rows run N-S on a 10% northward slope (0% cross-slope
+    // along rows, 10% cross-slope during 90-deg skid-steer pivot). Simulating the saved plan with
+    // a stricter robot (max_cross_slope_pct = 8%) must fail cleanly with a slope hazard.
+    let mut skid_input: Value =
+        serde_json::from_str(&fs::read_to_string(&input_path).unwrap()).unwrap();
+    skid_input["robot"]["min_turn_radius_m"] = serde_json::json!(0.0);
+    skid_input["robot"]["max_cross_slope_pct"] = serde_json::json!(18.0);
+    let cols = 12usize;
+    let rows = 22usize;
+    let mut elevs = Vec::with_capacity(cols * rows);
+    for r in 0..rows {
+        let y = (r as f64) * 5.0;
+        for _c in 0..cols {
+            elevs.push((0.10 * y) as f32);
+        }
+    }
+    skid_input["config"]["dem"] = serde_json::json!({
+        "origin_east_m": 0.0,
+        "origin_north_m": 0.0,
+        "cell_size_m": 5.0,
+        "cols": cols,
+        "rows": rows,
+        "elevations_m": elevs
+    });
+    fs::write(
+        &skid_dem_input_path,
+        serde_json::to_string(&skid_input).unwrap(),
+    )
+    .unwrap();
+
+    let skid_plan_out = run_cli(&[
+        "plan",
+        "--input",
+        skid_dem_input_path.to_str().unwrap(),
+        "--output",
+        skid_plan_path.to_str().unwrap(),
+    ]);
+    assert!(
+        skid_plan_out.status.success(),
+        "skid-steer DEM plan failed: {}",
+        String::from_utf8_lossy(&skid_plan_out.stderr)
+    );
+
+    let strict_robot = serde_json::json!({
+        "min_turn_radius_m": 0.0,
+        "max_cross_slope_pct": 8.0
+    });
+    fs::write(
+        &strict_robot_path,
+        serde_json::to_string(&strict_robot).unwrap(),
+    )
+    .unwrap();
+
+    let pivot_hazard_sim = run_cli(&[
+        "simulate-energy",
+        "--input",
+        skid_dem_input_path.to_str().unwrap(),
+        "--plan",
+        skid_plan_path.to_str().unwrap(),
+        "--robot",
+        strict_robot_path.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        pivot_hazard_sim.status.code(),
+        Some(1),
+        "expected skid-steer pivot cross-slope hazard rejection"
+    );
+    let hazard_stderr = String::from_utf8_lossy(&pivot_hazard_sim.stderr);
+    assert!(
+        hazard_stderr.contains("slope hazard"),
+        "expected slope hazard message, got: {hazard_stderr}"
+    );
+}
+
+#[test]
 fn unknown_subcommand_exits_with_usage_code() {
     let out = run_cli(&["does-not-exist"]);
     assert_eq!(out.status.code(), Some(2));

@@ -1711,6 +1711,41 @@ mod tests {
             .violations
             .iter()
             .any(|v| v.code == "ROW_GEOMETRY_MISMATCH"));
+
+        // 5. Flat scanned line skipping an interior reference hill (5, 0, 1) rejected!
+        let hill_rows = vec![RowPolyline {
+            row_id: 1,
+            waypoints: vec![[0.0, 0.0, 0.0], [5.0, 0.0, 1.0], [20.0, 0.0, 0.0]],
+            width_m: 3.0,
+            passes_required: 1,
+        }];
+        let mut hill_plan =
+            plan_mission(&hill_rows, &headland, dock, &robot, &cfg).expect("hill plan");
+        let h_seg = hill_plan.sorties[0]
+            .segments
+            .iter_mut()
+            .find(|s| s.kind == SegmentKind::RowScan)
+            .expect("hill row seg");
+        h_seg.waypoints = vec![[0.0, 0.0, 0.0], [20.0, 0.0, 0.0]]; // skips interior hill (5,0,1)!
+        let r_hill = validate_mission(&hill_rows, &headland, dock, &robot, &cfg, &hill_plan);
+        assert!(!r_hill.is_valid);
+        assert!(r_hill
+            .violations
+            .iter()
+            .any(|v| v.code == "ROW_GEOMETRY_MISMATCH"));
+
+        // 6. Empty rows, duplicate row_id, and non-positive width rejected by validate_mission.
+        let r_empty = validate_mission(&[], &headland, dock, &robot, &cfg, &empty_plan);
+        assert!(!r_empty.is_valid);
+        assert!(r_empty.violations.iter().any(|v| v.code == "EMPTY_FIELD"));
+
+        let dup_rows = vec![good_rows[0].clone(), good_rows[0].clone()];
+        let r_dup_id = validate_mission(&dup_rows, &headland, dock, &robot, &cfg, &empty_plan);
+        assert!(!r_dup_id.is_valid);
+        assert!(r_dup_id
+            .violations
+            .iter()
+            .any(|v| v.code == "DUPLICATE_ROW_ID"));
     }
 
     #[test]
@@ -1803,6 +1838,46 @@ mod tests {
                 })
             ),
             "high-altitude 1000 m DEM transit 30.001% grade must be rejected, got {res:?}"
+        );
+
+        // Multi-step 1000 m DEM transit where interior sample is 1000.0 and final endpoint is
+        // 1000.60004 over 2 m (2 steps of 1 m: interior 1000.0 -> endpoint 1000.30002 -> 30.002%)
+        // with non-f32-exact dock elevation 1000.00003: unified f64 z_ref prevents mixed-ref drift.
+        let dem_1m = DemGrid {
+            origin_east_m: -10.0,
+            origin_north_m: -10.0,
+            cell_size_m: 1.0,
+            cols: 40,
+            rows: 40,
+            elevations_m: vec![1000.0_f32; 1600],
+        };
+        let rows_steep2 = vec![RowPolyline {
+            row_id: 1,
+            waypoints: vec![[2.0, 0.0, 1000.30002], [2.0, 10.0, 1000.30002]],
+            width_m: 3.0,
+            passes_required: 1,
+        }];
+        let cfg_1m = PlannerConfig {
+            dem: Some(dem_1m),
+            sample_z_from_dem: false,
+            ..PlannerConfig::default()
+        };
+        let res2 = plan_mission(
+            &rows_steep2,
+            &headland,
+            [0.0, 0.0, 1000.00003],
+            &robot,
+            &cfg_1m,
+        );
+        assert!(
+            matches!(
+                res2,
+                Err(PlanError::HazardDetected {
+                    hazard: SegmentHazard::SlopeExceeded { .. },
+                    ..
+                })
+            ),
+            "multi-step 1000 m DEM transit with 30.002% last sub-step must be rejected, got {res2:?}"
         );
 
         // Safe 1000 m sloped DEM plan validates cleanly with exact prefix/materialization parity.

@@ -3790,8 +3790,10 @@ pub fn validate_mission(
             message: format!("{e}"),
         });
     }
+    let mut headland_ok = true;
     if let Err(e) = validate_headland_polygon(headland_boundary) {
         input_ok = false;
+        headland_ok = false;
         violations.push(ValidationViolation {
             code: String::from("INVALID_HEADLAND"),
             sortie_index: None,
@@ -3800,43 +3802,24 @@ pub fn validate_mission(
             message: format!("{e}"),
         });
     }
-    if dock_xyz_m.iter().any(|v| !v.is_finite()) {
-        input_ok = false;
-        violations.push(ValidationViolation {
-            code: String::from("INVALID_DOCK"),
-            sortie_index: None,
-            segment_index: None,
-            row_id: None,
-            message: String::from("dock_xyz_m contains non-finite coordinate"),
-        });
-    }
-    for row in rows {
-        if row.passes_required != 1 && row.passes_required != 2 {
+    if headland_ok {
+        let row_checker = HeadlandChecker::new(headland_boundary);
+        let mut seen_ids = Vec::with_capacity(rows.len());
+        if let Err(e) = validate_rows(rows, row_checker, dock_xyz_m, &mut seen_ids) {
             input_ok = false;
+            let (code, row_id) = match &e {
+                PlanError::EmptyField => ("EMPTY_FIELD", None),
+                PlanError::DuplicateRowId { row_id } => ("DUPLICATE_ROW_ID", Some(*row_id)),
+                PlanError::InvalidRowGeometry { row_id, .. } => ("INVALID_ROW", Some(*row_id)),
+                PlanError::InvalidHeadlandBoundary(_) => ("INVALID_DOCK", None),
+                _ => ("INVALID_INPUT", None),
+            };
             violations.push(ValidationViolation {
-                code: String::from("INVALID_ROW"),
+                code: String::from(code),
                 sortie_index: None,
                 segment_index: None,
-                row_id: Some(row.row_id),
-                message: format!(
-                    "row {} passes_required={} must be 1 or 2",
-                    row.row_id, row.passes_required
-                ),
-            });
-        }
-        if row.waypoints.len() < 2
-            || row
-                .waypoints
-                .iter()
-                .any(|wp| wp.iter().any(|v| !v.is_finite()))
-        {
-            input_ok = false;
-            violations.push(ValidationViolation {
-                code: String::from("INVALID_ROW"),
-                sortie_index: None,
-                segment_index: None,
-                row_id: Some(row.row_id),
-                message: format!("row {} has invalid or non-finite waypoints", row.row_id),
+                row_id,
+                message: format!("{e}"),
             });
         }
     }
@@ -4094,10 +4077,13 @@ pub fn validate_mission(
                                             s_last = s_proj;
                                         }
                                     }
+                                    let mut seg_cum_s = Vec::with_capacity(seg.waypoints.len());
                                     let mut seg_horiz_len = 0.0_f64;
+                                    seg_cum_s.push(0.0);
                                     for win in seg.waypoints.windows(2) {
                                         seg_horiz_len +=
                                             dist_2d([win[0][0], win[0][1]], [win[1][0], win[1][1]]);
+                                        seg_cum_s.push(seg_horiz_len);
                                         let mid = [
                                             0.5 * (win[0][0] + win[1][0]),
                                             0.5 * (win[0][1] + win[1][1]),
@@ -4120,6 +4106,25 @@ pub fn validate_mission(
                                     } else {
                                         (s_last, s_first)
                                     };
+                                    // Project interior reference vertices inside `(s_lo, s_hi)`
+                                    // back onto the scanned polyline so flat or straight-line
+                                    // scans cannot skip interior reference hills or bends.
+                                    for (ref_idx, &ref_wp) in rr.wps.iter().enumerate() {
+                                        let s_ref = rr.cum_s[ref_idx];
+                                        if s_ref > s_lo + 1e-6 && s_ref < s_hi - 1e-6 {
+                                            let (_, d_xy, d_z) = project_point_onto_polyline_3d(
+                                                ref_wp,
+                                                &seg.waypoints,
+                                                &seg_cum_s,
+                                            );
+                                            if d_xy > max_dev_xy {
+                                                max_dev_xy = d_xy;
+                                            }
+                                            if d_z > max_dev_z {
+                                                max_dev_z = d_z;
+                                            }
+                                        }
+                                    }
                                     let span_s = s_hi - s_lo;
                                     let len_err = fabs(seg_horiz_len - span_s);
                                     if max_dev_xy > 0.05

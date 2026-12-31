@@ -14,7 +14,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use sub_pathplan_core::{
     evaluate_segment_energy, plan_mission, plan_missions_batch, synthetic_benchmark_field,
-    synthetic_field_with_rows, validate_mission, EnergySample, MissionInput, MissionPlan,
+    synthetic_field_with_rows, validate_mission, DemGrid, EnergySample, MissionInput, MissionPlan,
     PlanError, PlannerConfig, RobotProfile, RoutingStrategy, SegmentHazard, SegmentKind, TurnKind,
     ValidationReport, ValidationViolation, CRATE_VERSION,
 };
@@ -1080,6 +1080,122 @@ fn last_heading_rad(wps: &[[f64; 3]]) -> Option<f64> {
     None
 }
 
+fn validate_planner_config(cfg: &PlannerConfig) -> Result<(), CliError> {
+    let vals = [
+        cfg.turn_scrub_wh_per_rad,
+        cfg.turn_slope_factor,
+        cfg.reverse_penalty_factor,
+        cfg.headland_clearance_m,
+        cfg.arc_sample_step_m,
+        cfg.turn_arc_max_step_rad,
+        cfg.transit_sample_step_m,
+    ];
+    if vals.iter().any(|v| !v.is_finite()) {
+        return Err(CliError::runtime(
+            "invalid planner config: contains non-finite value",
+        ));
+    }
+    if cfg.turn_scrub_wh_per_rad < 0.0 || cfg.turn_slope_factor < 0.0 {
+        return Err(CliError::runtime(
+            "invalid planner config: turn scrub parameters must be non-negative",
+        ));
+    }
+    if cfg.reverse_penalty_factor < 1.0 {
+        return Err(CliError::runtime(
+            "invalid planner config: reverse_penalty_factor must be >= 1.0",
+        ));
+    }
+    if cfg.headland_clearance_m < 0.0 {
+        return Err(CliError::runtime(
+            "invalid planner config: headland_clearance_m must be non-negative",
+        ));
+    }
+    if !(0.05..=20.0).contains(&cfg.arc_sample_step_m) {
+        return Err(CliError::runtime(
+            "invalid planner config: arc_sample_step_m must be in 0.05..=20.0 m",
+        ));
+    }
+    if !(0.0..=1.0).contains(&cfg.turn_arc_max_step_rad) {
+        return Err(CliError::runtime(
+            "invalid planner config: turn_arc_max_step_rad must be in 0..=1 rad",
+        ));
+    }
+    if cfg.transit_sample_step_m != 0.0 && !(0.25..=50.0).contains(&cfg.transit_sample_step_m) {
+        return Err(CliError::runtime(
+            "invalid planner config: transit_sample_step_m must be 0 or in 0.25..=50.0 m",
+        ));
+    }
+    if let Some(dem) = &cfg.dem {
+        dem.validate()
+            .map_err(|e| CliError::runtime(format!("invalid DEM in planner config: {e}")))?;
+    }
+    Ok(())
+}
+
+fn wrap_angle_2pi_rad(a: f64) -> f64 {
+    a.rem_euclid(2.0 * PI)
+}
+
+/// Closed-form maximum lateral cross-slope (`%`) experienced during an in-place skid-steer
+/// pivot at `xy` sweeping from `h_from` to `h_to` along the shortest angular arc.
+fn skid_steer_pivot_max_cross_slope(
+    xy: [f64; 2],
+    h_from: f64,
+    h_to: f64,
+    dem: Option<&DemGrid>,
+) -> f64 {
+    let Some(grid) = dem else {
+        return 0.0;
+    };
+    let (gx, gy) = grid.sample_gradient(xy[0], xy[1]);
+    let grad_mag = gx.hypot(gy);
+    if grad_mag <= 1e-12 {
+        return 0.0;
+    }
+    let c0 = (100.0 * (-gx * h_from.sin() + gy * h_from.cos())).abs();
+    let c1 = (100.0 * (-gx * h_to.sin() + gy * h_to.cos())).abs();
+    let mut best = c0.max(c1);
+    let delta = wrap_angle_rad(h_to - h_from);
+    if delta.abs() > 1e-9 {
+        let th_max = (-gx).atan2(gy);
+        let th_min = wrap_angle_rad(th_max + PI);
+        for cand in [th_max, th_min] {
+            let in_span = if delta > 0.0 {
+                wrap_angle_2pi_rad(cand - h_from) <= delta + 1e-9
+            } else {
+                wrap_angle_2pi_rad(h_from - cand) <= (-delta) + 1e-9
+            };
+            if in_span {
+                best = best.max(100.0 * grad_mag);
+            }
+        }
+    }
+    best
+}
+
+fn polyline_interior_pivot_max_cross_slope(wps: &[[f64; 3]], dem: Option<&DemGrid>) -> f64 {
+    if dem.is_none() || wps.len() < 3 {
+        return 0.0;
+    }
+    let mut best = 0.0_f64;
+    let mut prev: Option<(f64, [f64; 2])> = None;
+    for win in wps.windows(2) {
+        let dx = win[1][0] - win[0][0];
+        let dy = win[1][1] - win[0][1];
+        if dx * dx + dy * dy <= 1e-18 {
+            continue;
+        }
+        let h = dy.atan2(dx);
+        if let Some((ph, pivot_xy)) = prev {
+            if wrap_angle_rad(h - ph).abs() > 1e-6 {
+                best = best.max(skid_steer_pivot_max_cross_slope(pivot_xy, ph, h, dem));
+            }
+        }
+        prev = Some((h, [win[1][0], win[1][1]]));
+    }
+    best
+}
+
 /// Independently re-integrates a [`MissionPlan`] from its waypoints against the active
 /// [`RobotProfile`] and [`PlannerConfig`] so `--robot` overrides recompute traction,
 /// auxiliary, headland/corridor scrub, skid-steer spin aux, slope hazards, and
@@ -1089,6 +1205,11 @@ fn reintegrate_plan_energy(
     robot: &RobotProfile,
     cfg: &PlannerConfig,
 ) -> Result<Vec<EnergySample>, CliError> {
+    robot
+        .validate()
+        .map_err(|e| CliError::runtime(format!("invalid robot profile: {e}")))?;
+    validate_planner_config(cfg)?;
+
     let dem = cfg.dem.as_ref();
     let rev_pen = f64::from(cfg.reverse_penalty_factor).max(1.0);
     let k_turn = f64::from(cfg.turn_scrub_wh_per_rad).max(0.0);
@@ -1253,6 +1374,74 @@ fn reintegrate_plan_energy(
                     max_cross = max_cross.max(eval.cross_slope_pct.abs());
                 }
             }
+
+            let mut pivot_cross = 0.0_f64;
+            match seg.kind {
+                SegmentKind::HeadlandTurn if seg.turn_kind == TurnKind::SkidSteer => {
+                    if let (Some(first_wp), Some(last_wp)) =
+                        (seg.waypoints.first(), seg.waypoints.last())
+                    {
+                        pivot_cross = pivot_cross
+                            .max(polyline_interior_pivot_max_cross_slope(&seg.waypoints, dem));
+                        if let (Some(h_exit), Some(h_entry)) = (prev_seg_heading, next_seg_heading)
+                        {
+                            if seg_dist > 1e-6 {
+                                if let (Some(h_start), Some(h_end)) = (
+                                    first_heading_rad(&seg.waypoints),
+                                    last_heading_rad(&seg.waypoints),
+                                ) {
+                                    pivot_cross = pivot_cross
+                                        .max(skid_steer_pivot_max_cross_slope(
+                                            [first_wp[0], first_wp[1]],
+                                            h_exit,
+                                            h_start,
+                                            dem,
+                                        ))
+                                        .max(skid_steer_pivot_max_cross_slope(
+                                            [last_wp[0], last_wp[1]],
+                                            h_end,
+                                            h_entry,
+                                            dem,
+                                        ));
+                                }
+                            } else {
+                                pivot_cross = pivot_cross.max(skid_steer_pivot_max_cross_slope(
+                                    [first_wp[0], first_wp[1]],
+                                    h_exit,
+                                    h_entry,
+                                    dem,
+                                ));
+                            }
+                        } else if let Some(grid) = dem {
+                            let (gx, gy) = grid.sample_gradient(first_wp[0], first_wp[1]);
+                            pivot_cross = pivot_cross.max(100.0 * gx.hypot(gy));
+                        }
+                    }
+                }
+                SegmentKind::TransitFromDock | SegmentKind::TransitToDock
+                    if robot.min_turn_radius_m <= 1e-9 =>
+                {
+                    pivot_cross = polyline_interior_pivot_max_cross_slope(&seg.waypoints, dem);
+                }
+                _ => {}
+            }
+
+            if pivot_cross > f64::from(robot.max_cross_slope_pct) + 1e-5 {
+                let err = PlanError::HazardDetected {
+                    row_id: seg.row_id,
+                    segment_index: seg_idx,
+                    hazard: SegmentHazard::SlopeExceeded {
+                        long_slope_pct: 0.0,
+                        max_long_slope_pct: robot.max_long_slope_pct,
+                        cross_slope_pct: pivot_cross as f32,
+                        max_cross_slope_pct: robot.max_cross_slope_pct,
+                    },
+                };
+                return Err(CliError::runtime(format!(
+                    "plan energy simulation failed: {err}"
+                )));
+            }
+            max_cross = max_cross.max(pivot_cross);
 
             let worst_slope = max_long.max(max_cross);
             match seg.kind {

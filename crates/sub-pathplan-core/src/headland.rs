@@ -964,7 +964,7 @@ struct StreamTurnCtx {
     max_cross_lim: f32,
     inv_3600: f32,
     inv_tl: f32,
-    z_ref_f32: f32,
+    z_ref: f64,
     ez0: f32,
     ez1: f32,
     dz_tot: f32,
@@ -1001,7 +1001,7 @@ fn flush_turn_chunk_8(
     let (mut zs, gxs, gys) = if let Some(grid) = dem {
         let (mut gz, gx, gy) = grid.sample_elev_and_grad_x8_f32(bx, by);
         for z in &mut gz {
-            *z -= ctx.z_ref_f32;
+            *z = (*z as f64 - ctx.z_ref) as f32;
         }
         (gz, gx, gy)
     } else {
@@ -1198,7 +1198,7 @@ fn flush_turn_chunk_4(
     let (mut zs, gxs, gys) = if let Some(grid) = dem {
         let (mut gz, gx, gy) = grid.sample_elev_and_grad_x4_f32(bx, by);
         for z in &mut gz {
-            *z -= ctx.z_ref_f32;
+            *z = (*z as f64 - ctx.z_ref) as f32;
         }
         (gz, gx, gy)
     } else {
@@ -1414,7 +1414,7 @@ fn eval_forward_turn_streaming_f32(
         } else {
             0.0
         },
-        z_ref_f32: exit_z_m as f32,
+        z_ref: exit_z_m,
         ez0: 0.0_f32,
         ez1: (entry_z_m - exit_z_m) as f32,
         dz_tot: (entry_z_m - exit_z_m) as f32,
@@ -1635,7 +1635,15 @@ fn eval_forward_turn_streaming_f32(
             let is_last = idx + 1 == buf_len;
             let (z, gx_cur, gy_cur) = if let Some(grid) = dem {
                 let (gz, gx, gy) = grid.sample_elev_and_grad_f32(x, y);
-                (if is_last { ctx.ez1 } else { gz - ctx.z_ref_f32 }, gx, gy)
+                (
+                    if is_last {
+                        ctx.ez1
+                    } else {
+                        (gz as f64 - ctx.z_ref) as f32
+                    },
+                    gx,
+                    gy,
+                )
             } else {
                 let lz = if is_last {
                     ctx.ez1
@@ -1757,7 +1765,7 @@ fn eval_forward_turn_fused(
     } else {
         0.0
     };
-    let z_ref_f32 = exit_z_m as f32;
+    let z_ref = exit_z_m;
     let ez0 = 0.0_f32;
     let ez1 = (entry_z_m - exit_z_m) as f32;
     let dz_tot = (entry_z_m - exit_z_m) as f32;
@@ -1794,7 +1802,7 @@ fn eval_forward_turn_fused(
             let (mut gz, gx, gy) = grid.sample_elev_and_grad_x4_f32(xs, ys);
             for lane in 0..4 {
                 waypoints[k + lane][2] = gz[lane] as f64;
-                gz[lane] -= z_ref_f32;
+                gz[lane] = (gz[lane] as f64 - z_ref) as f32;
             }
             (gz, gx, gy)
         } else {
@@ -1971,7 +1979,7 @@ fn eval_forward_turn_fused(
                 (ez1, gx, gy)
             } else {
                 waypoints[k][2] = gz as f64;
-                (gz - z_ref_f32, gx, gy)
+                ((gz as f64 - z_ref) as f32, gx, gy)
             }
         } else {
             let lz = if is_last {
@@ -2314,7 +2322,7 @@ struct TurnBatch8Ctx {
     rx1: [f32; 8],
     ry0: [f32; 8],
     ry1: [f32; 8],
-    z_ref_f32: [f32; 8],
+    z_ref: [f64; 8],
     ez0: [f32; 8],
     ez1: [f32; 8],
     dz_tot: [f32; 8],
@@ -2364,7 +2372,7 @@ fn step_turn_batch8(
     let (mut zs, gxs, gys) = if let Some(grid) = dem {
         let (mut gz, gx, gy) = grid.sample_elev_and_grad_x8_f32(sx, sy);
         for l in 0..8 {
-            gz[l] -= ctx.z_ref_f32[l];
+            gz[l] = (gz[l] as f64 - ctx.z_ref[l]) as f32;
         }
         (gz, gx, gy)
     } else {
@@ -2502,7 +2510,7 @@ pub(crate) fn eval_antiparallel_dubins_batch8(
     let mut rx1s = [0.0_f32; 8];
     let mut ry0s = [0.0_f32; 8];
     let mut ry1s = [0.0_f32; 8];
-    let mut z_ref_f32s = [0.0_f32; 8];
+    let mut z_refs = [0.0_f64; 8];
     let mut ez0s = [0.0_f32; 8];
     let mut ez1s = [0.0_f32; 8];
     let mut dz_tots = [0.0_f32; 8];
@@ -2646,7 +2654,7 @@ pub(crate) fn eval_antiparallel_dubins_batch8(
         rx1s[l] = (bx1 - lox) as f32;
         ry0s[l] = (by0 - loy) as f32;
         ry1s[l] = (by1 - loy) as f32;
-        z_ref_f32s[l] = it.exit_z_m as f32;
+        z_refs[l] = it.exit_z_m;
         ez0s[l] = 0.0_f32;
         ez1s[l] = (it.entry_z_m - it.exit_z_m) as f32;
         dz_tots[l] = (it.entry_z_m - it.exit_z_m) as f32;
@@ -2702,7 +2710,7 @@ pub(crate) fn eval_antiparallel_dubins_batch8(
             rx1s[l] = rx1s[ref_l];
             ry0s[l] = ry0s[ref_l];
             ry1s[l] = ry1s[ref_l];
-            z_ref_f32s[l] = z_ref_f32s[ref_l];
+            z_refs[l] = z_refs[ref_l];
             ez0s[l] = ez0s[ref_l];
             ez1s[l] = ez1s[ref_l];
             dz_tots[l] = dz_tots[ref_l];
@@ -2758,7 +2766,7 @@ pub(crate) fn eval_antiparallel_dubins_batch8(
         rx1: rx1s,
         ry0: ry0s,
         ry1: ry1s,
-        z_ref_f32: z_ref_f32s,
+        z_ref: z_refs,
         ez0: ez0s,
         ez1: ez1s,
         dz_tot: dz_tots,
@@ -3781,8 +3789,8 @@ fn eval_single_leg_both_dirs(
     let ds_horiz = (d / (n as f64)) as f32;
     let inv_ds_horiz = 1.0_f32 / ds_horiz;
     let ds_h2 = ds_horiz * ds_horiz;
-    let dx_step = ((b[0] - a[0]) / (n as f64)) as f32;
-    let dy_step = ((b[1] - a[1]) / (n as f64)) as f32;
+    let dx_step_f64 = (b[0] - a[0]) / (n as f64);
+    let dy_step_f64 = (b[1] - a[1]) / (n as f64);
 
     let mut total_dist = 0.0_f64;
     let mut total_dur = 0.0_f64;
@@ -3794,9 +3802,9 @@ fn eval_single_leg_both_dirs(
     let (oe, on) = dem.map_or((a[0], a[1]), |g| (g.origin_east_m, g.origin_north_m));
     let ax_rel = (a[0] - oe) as f32;
     let ay_rel = (a[1] - on) as f32;
-    let z_ref_f32 = z_a as f32;
+    let z_ref = z_a;
     let ez_a = 0.0_f32;
-    let ez_b = (z_b - z_a) as f32;
+    let ez_b = (z_b - z_ref) as f32;
 
     let mut prev_z = ez_a;
     let mut prev_grad = if let Some(grid) = dem {
@@ -3817,30 +3825,30 @@ fn eval_single_leg_both_dirs(
         let mut v_ml = [0.0_f32; 8];
         let mut v_mc = [0.0_f32; 8];
         while k + 7 <= n {
-            let kf0 = k as f32;
+            let kf0 = k as f64;
             let xs = [
-                ax_rel + kf0 * dx_step,
-                ax_rel + (kf0 + 1.0) * dx_step,
-                ax_rel + (kf0 + 2.0) * dx_step,
-                ax_rel + (kf0 + 3.0) * dx_step,
-                ax_rel + (kf0 + 4.0) * dx_step,
-                ax_rel + (kf0 + 5.0) * dx_step,
-                ax_rel + (kf0 + 6.0) * dx_step,
-                ax_rel + (kf0 + 7.0) * dx_step,
+                (a[0] + kf0 * dx_step_f64 - oe) as f32,
+                (a[0] + (kf0 + 1.0) * dx_step_f64 - oe) as f32,
+                (a[0] + (kf0 + 2.0) * dx_step_f64 - oe) as f32,
+                (a[0] + (kf0 + 3.0) * dx_step_f64 - oe) as f32,
+                (a[0] + (kf0 + 4.0) * dx_step_f64 - oe) as f32,
+                (a[0] + (kf0 + 5.0) * dx_step_f64 - oe) as f32,
+                (a[0] + (kf0 + 6.0) * dx_step_f64 - oe) as f32,
+                (a[0] + (kf0 + 7.0) * dx_step_f64 - oe) as f32,
             ];
             let ys = [
-                ay_rel + kf0 * dy_step,
-                ay_rel + (kf0 + 1.0) * dy_step,
-                ay_rel + (kf0 + 2.0) * dy_step,
-                ay_rel + (kf0 + 3.0) * dy_step,
-                ay_rel + (kf0 + 4.0) * dy_step,
-                ay_rel + (kf0 + 5.0) * dy_step,
-                ay_rel + (kf0 + 6.0) * dy_step,
-                ay_rel + (kf0 + 7.0) * dy_step,
+                (a[1] + kf0 * dy_step_f64 - on) as f32,
+                (a[1] + (kf0 + 1.0) * dy_step_f64 - on) as f32,
+                (a[1] + (kf0 + 2.0) * dy_step_f64 - on) as f32,
+                (a[1] + (kf0 + 3.0) * dy_step_f64 - on) as f32,
+                (a[1] + (kf0 + 4.0) * dy_step_f64 - on) as f32,
+                (a[1] + (kf0 + 5.0) * dy_step_f64 - on) as f32,
+                (a[1] + (kf0 + 6.0) * dy_step_f64 - on) as f32,
+                (a[1] + (kf0 + 7.0) * dy_step_f64 - on) as f32,
             ];
             let (mut zs, gxs, gys) = grid.sample_elev_and_grad_x8_f32(xs, ys);
             for z in &mut zs {
-                *z -= z_ref_f32;
+                *z = (*z as f64 - z_ref) as f32;
             }
             if k + 7 == n {
                 zs[7] = ez_b;
@@ -3959,22 +3967,22 @@ fn eval_single_leg_both_dirs(
             max_cross = mc;
         }
         while k + 3 <= n {
-            let kf0 = k as f32;
+            let kf0 = k as f64;
             let xs = [
-                ax_rel + kf0 * dx_step,
-                ax_rel + (kf0 + 1.0) * dx_step,
-                ax_rel + (kf0 + 2.0) * dx_step,
-                ax_rel + (kf0 + 3.0) * dx_step,
+                (a[0] + kf0 * dx_step_f64 - oe) as f32,
+                (a[0] + (kf0 + 1.0) * dx_step_f64 - oe) as f32,
+                (a[0] + (kf0 + 2.0) * dx_step_f64 - oe) as f32,
+                (a[0] + (kf0 + 3.0) * dx_step_f64 - oe) as f32,
             ];
             let ys = [
-                ay_rel + kf0 * dy_step,
-                ay_rel + (kf0 + 1.0) * dy_step,
-                ay_rel + (kf0 + 2.0) * dy_step,
-                ay_rel + (kf0 + 3.0) * dy_step,
+                (a[1] + kf0 * dy_step_f64 - on) as f32,
+                (a[1] + (kf0 + 1.0) * dy_step_f64 - on) as f32,
+                (a[1] + (kf0 + 2.0) * dy_step_f64 - on) as f32,
+                (a[1] + (kf0 + 3.0) * dy_step_f64 - on) as f32,
             ];
             let (mut zs, gxs, gys) = grid.sample_elev_and_grad_x4_f32(xs, ys);
             for z in &mut zs {
-                *z -= z_ref_f32;
+                *z = (*z as f64 - z_ref) as f32;
             }
             if k + 3 == n {
                 zs[3] = ez_b;
@@ -4063,18 +4071,25 @@ fn eval_single_leg_both_dirs(
     }
 
     while k <= n {
-        let kf = k as f32;
-        let x = ax_rel + kf * dx_step;
-        let y = ay_rel + kf * dy_step;
+        let kf = k as f64;
+        let x = (a[0] + kf * dx_step_f64 - oe) as f32;
+        let y = (a[1] + kf * dy_step_f64 - on) as f32;
         let is_final = k == n;
         let (z, cur_grad) = if let Some(grid) = dem {
             let (gz, gx, gy) = grid.sample_elev_and_grad_f32(x, y);
-            (if is_final { ez_b } else { gz - z_ref_f32 }, (gx, gy))
+            (
+                if is_final {
+                    ez_b
+                } else {
+                    (gz as f64 - z_ref) as f32
+                },
+                (gx, gy),
+            )
         } else {
             let lz = if is_final {
                 ez_b
             } else {
-                ez_a + (kf / (n as f32)) * (ez_b - ez_a)
+                ez_a + ((kf as f32) / (n as f32)) * (ez_b - ez_a)
             };
             (lz, (0.0_f32, 0.0_f32))
         };
@@ -4820,7 +4835,10 @@ impl DockTransitCache {
                         dem,
                     )
                     .map(|leg| {
-                        let acc = if kind == 0 { leg } else { pref.combine(leg) };
+                        let mut acc = if kind == 0 { leg } else { pref.combine(leg) };
+                        if skid_corridor_pivot_cross > acc.max_cross {
+                            acc.max_cross = skid_corridor_pivot_cross;
+                        }
                         let scrub = if kind == 0 {
                             0.0
                         } else {
@@ -4855,10 +4873,7 @@ impl DockTransitCache {
             };
 
             match eval_res {
-                Ok((mut acc, scrub)) => {
-                    if skid_corridor_pivot_cross > acc.max_cross {
-                        acc.max_cross = skid_corridor_pivot_cross;
-                    }
+                Ok((acc, scrub)) => {
                     let to_cost = TransitCost {
                         dist: acc.dist,
                         dur: acc.dur,
