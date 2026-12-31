@@ -2322,7 +2322,8 @@ struct TurnBatch8Ctx {
     rx1: [f32; 8],
     ry0: [f32; 8],
     ry1: [f32; 8],
-    z_ref: [f64; 8],
+    z_ref_hi: [f32; 8],
+    z_ref_lo: [f32; 8],
     ez0: [f32; 8],
     ez1: [f32; 8],
     dz_tot: [f32; 8],
@@ -2372,7 +2373,7 @@ fn step_turn_batch8(
     let (mut zs, gxs, gys) = if let Some(grid) = dem {
         let (mut gz, gx, gy) = grid.sample_elev_and_grad_x8_f32(sx, sy);
         for l in 0..8 {
-            gz[l] = (gz[l] as f64 - ctx.z_ref[l]) as f32;
+            gz[l] = (gz[l] - ctx.z_ref_hi[l]) - ctx.z_ref_lo[l];
         }
         (gz, gx, gy)
     } else {
@@ -2751,6 +2752,14 @@ pub(crate) fn eval_antiparallel_dubins_batch8(
         sd2s[l] = last_s;
     }
 
+    let mut z_ref_hi = [0.0_f32; 8];
+    let mut z_ref_lo = [0.0_f32; 8];
+    for l in 0..8 {
+        let hi = z_refs[l] as f32;
+        z_ref_hi[l] = hi;
+        z_ref_lo[l] = (z_refs[l] - hi as f64) as f32;
+    }
+
     let v = robot.headland_speed_m_s.max(1e-6);
     let ctx = TurnBatch8Ctx {
         c_rr: robot.rolling_coeff,
@@ -2766,7 +2775,8 @@ pub(crate) fn eval_antiparallel_dubins_batch8(
         rx1: rx1s,
         ry0: ry0s,
         ry1: ry1s,
-        z_ref: z_refs,
+        z_ref_hi,
+        z_ref_lo,
         ez0: ez0s,
         ez1: ez1s,
         dz_tot: dz_tots,
@@ -3800,9 +3810,13 @@ fn eval_single_leg_both_dirs(
     let mut max_cross = 0.0_f32;
 
     let (oe, on) = dem.map_or((a[0], a[1]), |g| (g.origin_east_m, g.origin_north_m));
-    let ax_rel = (a[0] - oe) as f32;
-    let ay_rel = (a[1] - on) as f32;
+    let ax_rel_f64 = a[0] - oe;
+    let ay_rel_f64 = a[1] - on;
+    let ax_rel = ax_rel_f64 as f32;
+    let ay_rel = ay_rel_f64 as f32;
     let z_ref = z_a;
+    let z_ref_hi = z_ref as f32;
+    let z_ref_lo = (z_ref - z_ref_hi as f64) as f32;
     let ez_a = 0.0_f32;
     let ez_b = (z_b - z_ref) as f32;
 
@@ -3827,28 +3841,28 @@ fn eval_single_leg_both_dirs(
         while k + 7 <= n {
             let kf0 = k as f64;
             let xs = [
-                (a[0] + kf0 * dx_step_f64 - oe) as f32,
-                (a[0] + (kf0 + 1.0) * dx_step_f64 - oe) as f32,
-                (a[0] + (kf0 + 2.0) * dx_step_f64 - oe) as f32,
-                (a[0] + (kf0 + 3.0) * dx_step_f64 - oe) as f32,
-                (a[0] + (kf0 + 4.0) * dx_step_f64 - oe) as f32,
-                (a[0] + (kf0 + 5.0) * dx_step_f64 - oe) as f32,
-                (a[0] + (kf0 + 6.0) * dx_step_f64 - oe) as f32,
-                (a[0] + (kf0 + 7.0) * dx_step_f64 - oe) as f32,
+                (ax_rel_f64 + kf0 * dx_step_f64) as f32,
+                (ax_rel_f64 + (kf0 + 1.0) * dx_step_f64) as f32,
+                (ax_rel_f64 + (kf0 + 2.0) * dx_step_f64) as f32,
+                (ax_rel_f64 + (kf0 + 3.0) * dx_step_f64) as f32,
+                (ax_rel_f64 + (kf0 + 4.0) * dx_step_f64) as f32,
+                (ax_rel_f64 + (kf0 + 5.0) * dx_step_f64) as f32,
+                (ax_rel_f64 + (kf0 + 6.0) * dx_step_f64) as f32,
+                (ax_rel_f64 + (kf0 + 7.0) * dx_step_f64) as f32,
             ];
             let ys = [
-                (a[1] + kf0 * dy_step_f64 - on) as f32,
-                (a[1] + (kf0 + 1.0) * dy_step_f64 - on) as f32,
-                (a[1] + (kf0 + 2.0) * dy_step_f64 - on) as f32,
-                (a[1] + (kf0 + 3.0) * dy_step_f64 - on) as f32,
-                (a[1] + (kf0 + 4.0) * dy_step_f64 - on) as f32,
-                (a[1] + (kf0 + 5.0) * dy_step_f64 - on) as f32,
-                (a[1] + (kf0 + 6.0) * dy_step_f64 - on) as f32,
-                (a[1] + (kf0 + 7.0) * dy_step_f64 - on) as f32,
+                (ay_rel_f64 + kf0 * dy_step_f64) as f32,
+                (ay_rel_f64 + (kf0 + 1.0) * dy_step_f64) as f32,
+                (ay_rel_f64 + (kf0 + 2.0) * dy_step_f64) as f32,
+                (ay_rel_f64 + (kf0 + 3.0) * dy_step_f64) as f32,
+                (ay_rel_f64 + (kf0 + 4.0) * dy_step_f64) as f32,
+                (ay_rel_f64 + (kf0 + 5.0) * dy_step_f64) as f32,
+                (ay_rel_f64 + (kf0 + 6.0) * dy_step_f64) as f32,
+                (ay_rel_f64 + (kf0 + 7.0) * dy_step_f64) as f32,
             ];
             let (mut zs, gxs, gys) = grid.sample_elev_and_grad_x8_f32(xs, ys);
             for z in &mut zs {
-                *z = (*z as f64 - z_ref) as f32;
+                *z = (*z - z_ref_hi) - z_ref_lo;
             }
             if k + 7 == n {
                 zs[7] = ez_b;
@@ -3969,20 +3983,20 @@ fn eval_single_leg_both_dirs(
         while k + 3 <= n {
             let kf0 = k as f64;
             let xs = [
-                (a[0] + kf0 * dx_step_f64 - oe) as f32,
-                (a[0] + (kf0 + 1.0) * dx_step_f64 - oe) as f32,
-                (a[0] + (kf0 + 2.0) * dx_step_f64 - oe) as f32,
-                (a[0] + (kf0 + 3.0) * dx_step_f64 - oe) as f32,
+                (ax_rel_f64 + kf0 * dx_step_f64) as f32,
+                (ax_rel_f64 + (kf0 + 1.0) * dx_step_f64) as f32,
+                (ax_rel_f64 + (kf0 + 2.0) * dx_step_f64) as f32,
+                (ax_rel_f64 + (kf0 + 3.0) * dx_step_f64) as f32,
             ];
             let ys = [
-                (a[1] + kf0 * dy_step_f64 - on) as f32,
-                (a[1] + (kf0 + 1.0) * dy_step_f64 - on) as f32,
-                (a[1] + (kf0 + 2.0) * dy_step_f64 - on) as f32,
-                (a[1] + (kf0 + 3.0) * dy_step_f64 - on) as f32,
+                (ay_rel_f64 + kf0 * dy_step_f64) as f32,
+                (ay_rel_f64 + (kf0 + 1.0) * dy_step_f64) as f32,
+                (ay_rel_f64 + (kf0 + 2.0) * dy_step_f64) as f32,
+                (ay_rel_f64 + (kf0 + 3.0) * dy_step_f64) as f32,
             ];
             let (mut zs, gxs, gys) = grid.sample_elev_and_grad_x4_f32(xs, ys);
             for z in &mut zs {
-                *z = (*z as f64 - z_ref) as f32;
+                *z = (*z - z_ref_hi) - z_ref_lo;
             }
             if k + 3 == n {
                 zs[3] = ez_b;

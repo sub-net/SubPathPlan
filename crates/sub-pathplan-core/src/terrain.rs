@@ -55,19 +55,17 @@ impl DemGrid {
         (c0, r0, fu, fv)
     }
 
-    #[inline]
-    fn elev_at(&self, col: usize, row: usize) -> f64 {
-        self.elevations_m[row * self.cols + col] as f64
-    }
-
     /// Bilinearly interpolates terrain elevation `z_up_m` at `(east_m, north_m)`.
     #[must_use]
     pub fn sample_elevation(&self, east_m: f64, north_m: f64) -> f64 {
         let (c0, r0, fu, fv) = self.cell_and_frac(east_m, north_m);
-        let z00 = self.elev_at(c0, r0);
-        let z10 = self.elev_at(c0 + 1, r0);
-        let z01 = self.elev_at(c0, r0 + 1);
-        let z11 = self.elev_at(c0 + 1, r0 + 1);
+        let cols = self.cols;
+        let idx0 = r0 * cols + c0;
+        let span = &self.elevations_m[idx0..idx0 + cols + 2];
+        let z00 = span[0] as f64;
+        let z10 = span[1] as f64;
+        let z01 = span[cols] as f64;
+        let z11 = span[cols + 1] as f64;
         let z0 = z00 + fu * (z10 - z00);
         let z1 = z01 + fu * (z11 - z01);
         z0 + fv * (z1 - z0)
@@ -77,10 +75,13 @@ impl DemGrid {
     #[must_use]
     pub fn sample_gradient(&self, east_m: f64, north_m: f64) -> (f64, f64) {
         let (c0, r0, fu, fv) = self.cell_and_frac(east_m, north_m);
-        let z00 = self.elev_at(c0, r0);
-        let z10 = self.elev_at(c0 + 1, r0);
-        let z01 = self.elev_at(c0, r0 + 1);
-        let z11 = self.elev_at(c0 + 1, r0 + 1);
+        let cols = self.cols;
+        let idx0 = r0 * cols + c0;
+        let span = &self.elevations_m[idx0..idx0 + cols + 2];
+        let z00 = span[0] as f64;
+        let z10 = span[1] as f64;
+        let z01 = span[cols] as f64;
+        let z11 = span[cols + 1] as f64;
         let dz_dx = ((1.0 - fv) * (z10 - z00) + fv * (z11 - z01)) / self.cell_size_m;
         let dz_dy = ((1.0 - fu) * (z01 - z00) + fu * (z11 - z10)) / self.cell_size_m;
         (dz_dx, dz_dy)
@@ -89,9 +90,8 @@ impl DemGrid {
     /// 4-wide SoA batch elevation + gradient sampling in relative `f32` coordinates
     /// (`rel_e = (east - origin_east_m) as f32`, `rel_n = (north - origin_north_m) as f32`).
     ///
-    /// Keeps all bilinear arithmetic in 4-wide `f32` (single SSE2 `xmm` / NEON / WASM128 vector,
-    /// zero `f32 -> f64` elevation casts, branchless `max/min` clamping) while preserving
-    /// precision for large ENU offsets via the caller's `f64` origin subtraction.
+    /// Splits pure-SIMD coordinate clamping/index math from the single-slice 4-corner gather
+    /// so LLVM vectorizes coordinate conversion cleanly and halves per-lane bounds checks.
     #[inline(always)]
     #[allow(clippy::manual_clamp)] // Branchless max/min vectorizes cleanly without clamp()'s panic check.
     pub(crate) fn sample_elev_and_grad_x4_f32(
@@ -101,34 +101,39 @@ impl DemGrid {
     ) -> ([f32; 4], [f32; 4], [f32; 4]) {
         let max_c = (self.cols - 1) as f32;
         let max_r = (self.rows - 1) as f32;
-        let max_c0 = self.cols - 2;
-        let max_r0 = self.rows - 2;
+        let max_c0 = (self.cols - 2) as u32;
+        let max_r0 = (self.rows - 2) as u32;
         let inv_cell = (1.0 / self.cell_size_m) as f32;
         let cols = self.cols;
         let elev = &self.elevations_m;
 
         let mut fu = [0.0_f32; 4];
         let mut fv = [0.0_f32; 4];
-        let mut z00 = [0.0_f32; 4];
-        let mut z10 = [0.0_f32; 4];
-        let mut z01 = [0.0_f32; 4];
-        let mut z11 = [0.0_f32; 4];
+        let mut c0s = [0u32; 4];
+        let mut r0s = [0u32; 4];
 
         for lane in 0..4 {
             let u = (rel_e[lane] * inv_cell).max(0.0).min(max_c);
             let v = (rel_n[lane] * inv_cell).max(0.0).min(max_r);
-            let c0 = ((u as u32) as usize).min(max_c0);
-            let r0 = ((v as u32) as usize).min(max_r0);
+            let c0 = (u as u32).min(max_c0);
+            let r0 = (v as u32).min(max_r0);
+            c0s[lane] = c0;
+            r0s[lane] = r0;
             fu[lane] = (u - c0 as f32).max(0.0).min(1.0);
             fv[lane] = (v - r0 as f32).max(0.0).min(1.0);
-            let idx0 = r0 * cols + c0;
-            let idx1 = idx0 + cols;
-            let lo = &elev[idx0..idx0 + 2];
-            let hi = &elev[idx1..idx1 + 2];
-            z00[lane] = lo[0];
-            z10[lane] = lo[1];
-            z01[lane] = hi[0];
-            z11[lane] = hi[1];
+        }
+
+        let mut z00 = [0.0_f32; 4];
+        let mut z10 = [0.0_f32; 4];
+        let mut z01 = [0.0_f32; 4];
+        let mut z11 = [0.0_f32; 4];
+        for lane in 0..4 {
+            let idx0 = (r0s[lane] as usize) * cols + (c0s[lane] as usize);
+            let span = &elev[idx0..idx0 + cols + 2];
+            z00[lane] = span[0];
+            z10[lane] = span[1];
+            z01[lane] = span[cols];
+            z11[lane] = span[cols + 1];
         }
 
         let mut z = [0.0_f32; 4];
@@ -165,34 +170,39 @@ impl DemGrid {
     ) -> ([f32; 8], [f32; 8], [f32; 8]) {
         let max_c = (self.cols - 1) as f32;
         let max_r = (self.rows - 1) as f32;
-        let max_c0 = self.cols - 2;
-        let max_r0 = self.rows - 2;
+        let max_c0 = (self.cols - 2) as u32;
+        let max_r0 = (self.rows - 2) as u32;
         let inv_cell = (1.0 / self.cell_size_m) as f32;
         let cols = self.cols;
         let elev = &self.elevations_m;
 
         let mut fu = [0.0_f32; 8];
         let mut fv = [0.0_f32; 8];
-        let mut z00 = [0.0_f32; 8];
-        let mut z10 = [0.0_f32; 8];
-        let mut z01 = [0.0_f32; 8];
-        let mut z11 = [0.0_f32; 8];
+        let mut c0s = [0u32; 8];
+        let mut r0s = [0u32; 8];
 
         for lane in 0..8 {
             let u = (rel_e[lane] * inv_cell).max(0.0).min(max_c);
             let v = (rel_n[lane] * inv_cell).max(0.0).min(max_r);
-            let c0 = ((u as u32) as usize).min(max_c0);
-            let r0 = ((v as u32) as usize).min(max_r0);
+            let c0 = (u as u32).min(max_c0);
+            let r0 = (v as u32).min(max_r0);
+            c0s[lane] = c0;
+            r0s[lane] = r0;
             fu[lane] = (u - c0 as f32).max(0.0).min(1.0);
             fv[lane] = (v - r0 as f32).max(0.0).min(1.0);
-            let idx0 = r0 * cols + c0;
-            let idx1 = idx0 + cols;
-            let lo = &elev[idx0..idx0 + 2];
-            let hi = &elev[idx1..idx1 + 2];
-            z00[lane] = lo[0];
-            z10[lane] = lo[1];
-            z01[lane] = hi[0];
-            z11[lane] = hi[1];
+        }
+
+        let mut z00 = [0.0_f32; 8];
+        let mut z10 = [0.0_f32; 8];
+        let mut z01 = [0.0_f32; 8];
+        let mut z11 = [0.0_f32; 8];
+        for lane in 0..8 {
+            let idx0 = (r0s[lane] as usize) * cols + (c0s[lane] as usize);
+            let span = &elev[idx0..idx0 + cols + 2];
+            z00[lane] = span[0];
+            z10[lane] = span[1];
+            z01[lane] = span[cols];
+            z11[lane] = span[cols + 1];
         }
 
         let mut z = [0.0_f32; 8];
@@ -223,34 +233,39 @@ impl DemGrid {
     pub(crate) fn sample_elevation_x4_f32(&self, rel_e: [f32; 4], rel_n: [f32; 4]) -> [f32; 4] {
         let max_c = (self.cols - 1) as f32;
         let max_r = (self.rows - 1) as f32;
-        let max_c0 = self.cols - 2;
-        let max_r0 = self.rows - 2;
+        let max_c0 = (self.cols - 2) as u32;
+        let max_r0 = (self.rows - 2) as u32;
         let inv_cell = (1.0 / self.cell_size_m) as f32;
         let cols = self.cols;
         let elev = &self.elevations_m;
 
         let mut fu = [0.0_f32; 4];
         let mut fv = [0.0_f32; 4];
-        let mut z00 = [0.0_f32; 4];
-        let mut z10 = [0.0_f32; 4];
-        let mut z01 = [0.0_f32; 4];
-        let mut z11 = [0.0_f32; 4];
+        let mut c0s = [0u32; 4];
+        let mut r0s = [0u32; 4];
 
         for lane in 0..4 {
             let u = (rel_e[lane] * inv_cell).max(0.0).min(max_c);
             let v = (rel_n[lane] * inv_cell).max(0.0).min(max_r);
-            let c0 = ((u as u32) as usize).min(max_c0);
-            let r0 = ((v as u32) as usize).min(max_r0);
+            let c0 = (u as u32).min(max_c0);
+            let r0 = (v as u32).min(max_r0);
+            c0s[lane] = c0;
+            r0s[lane] = r0;
             fu[lane] = (u - c0 as f32).max(0.0).min(1.0);
             fv[lane] = (v - r0 as f32).max(0.0).min(1.0);
-            let idx0 = r0 * cols + c0;
-            let idx1 = idx0 + cols;
-            let lo = &elev[idx0..idx0 + 2];
-            let hi = &elev[idx1..idx1 + 2];
-            z00[lane] = lo[0];
-            z10[lane] = lo[1];
-            z01[lane] = hi[0];
-            z11[lane] = hi[1];
+        }
+
+        let mut z00 = [0.0_f32; 4];
+        let mut z10 = [0.0_f32; 4];
+        let mut z01 = [0.0_f32; 4];
+        let mut z11 = [0.0_f32; 4];
+        for lane in 0..4 {
+            let idx0 = (r0s[lane] as usize) * cols + (c0s[lane] as usize);
+            let span = &elev[idx0..idx0 + cols + 2];
+            z00[lane] = span[0];
+            z10[lane] = span[1];
+            z01[lane] = span[cols];
+            z11[lane] = span[cols + 1];
         }
 
         let mut z = [0.0_f32; 4];
@@ -275,34 +290,39 @@ impl DemGrid {
     pub(crate) fn sample_elevation_x8_f32(&self, rel_e: [f32; 8], rel_n: [f32; 8]) -> [f32; 8] {
         let max_c = (self.cols - 1) as f32;
         let max_r = (self.rows - 1) as f32;
-        let max_c0 = self.cols - 2;
-        let max_r0 = self.rows - 2;
+        let max_c0 = (self.cols - 2) as u32;
+        let max_r0 = (self.rows - 2) as u32;
         let inv_cell = (1.0 / self.cell_size_m) as f32;
         let cols = self.cols;
         let elev = &self.elevations_m;
 
         let mut fu = [0.0_f32; 8];
         let mut fv = [0.0_f32; 8];
-        let mut z00 = [0.0_f32; 8];
-        let mut z10 = [0.0_f32; 8];
-        let mut z01 = [0.0_f32; 8];
-        let mut z11 = [0.0_f32; 8];
+        let mut c0s = [0u32; 8];
+        let mut r0s = [0u32; 8];
 
         for lane in 0..8 {
             let u = (rel_e[lane] * inv_cell).max(0.0).min(max_c);
             let v = (rel_n[lane] * inv_cell).max(0.0).min(max_r);
-            let c0 = ((u as u32) as usize).min(max_c0);
-            let r0 = ((v as u32) as usize).min(max_r0);
+            let c0 = (u as u32).min(max_c0);
+            let r0 = (v as u32).min(max_r0);
+            c0s[lane] = c0;
+            r0s[lane] = r0;
             fu[lane] = (u - c0 as f32).max(0.0).min(1.0);
             fv[lane] = (v - r0 as f32).max(0.0).min(1.0);
-            let idx0 = r0 * cols + c0;
-            let idx1 = idx0 + cols;
-            let lo = &elev[idx0..idx0 + 2];
-            let hi = &elev[idx1..idx1 + 2];
-            z00[lane] = lo[0];
-            z10[lane] = lo[1];
-            z01[lane] = hi[0];
-            z11[lane] = hi[1];
+        }
+
+        let mut z00 = [0.0_f32; 8];
+        let mut z10 = [0.0_f32; 8];
+        let mut z01 = [0.0_f32; 8];
+        let mut z11 = [0.0_f32; 8];
+        for lane in 0..8 {
+            let idx0 = (r0s[lane] as usize) * cols + (c0s[lane] as usize);
+            let span = &elev[idx0..idx0 + cols + 2];
+            z00[lane] = span[0];
+            z10[lane] = span[1];
+            z01[lane] = span[cols];
+            z11[lane] = span[cols + 1];
         }
 
         let mut z = [0.0_f32; 8];
@@ -355,11 +375,10 @@ impl DemGrid {
         let r0 = ((v as u32) as usize).min(self.rows - 2);
         let fu = (u - c0 as f32).max(0.0).min(1.0);
         let fv = (v - r0 as f32).max(0.0).min(1.0);
-        let idx0 = r0 * self.cols + c0;
-        let idx1 = idx0 + self.cols;
-        let lo = &self.elevations_m[idx0..idx0 + 2];
-        let hi = &self.elevations_m[idx1..idx1 + 2];
-        let (a, b, c, d) = (lo[0], lo[1], hi[0], hi[1]);
+        let cols = self.cols;
+        let idx0 = r0 * cols + c0;
+        let span = &self.elevations_m[idx0..idx0 + cols + 2];
+        let (a, b, c, d) = (span[0], span[1], span[cols], span[cols + 1]);
         let ba = b - a;
         let dc = d - c;
         let z_lo = a + fu * ba;
