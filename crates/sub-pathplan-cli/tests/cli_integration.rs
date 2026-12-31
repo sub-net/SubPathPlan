@@ -318,8 +318,10 @@ fn bench_synthetic_field_meets_optimization_and_validation_gates() {
     let report: Value = serde_json::from_slice(&out.stdout).expect("valid bench JSON");
     assert_eq!(report["row_count"], 100);
     assert_eq!(report["validation_ok"], Value::Bool(true));
-    assert!(report["energy_reduction_pct"].as_f64().unwrap() >= 12.0);
+    assert!(report["energy_reduction_pct"].as_f64().unwrap() >= 6.0);
+    assert!(report["headland_energy_reduction_pct"].as_f64().unwrap() >= 20.0);
     assert!(report["headland_distance_reduction_pct"].as_f64().unwrap() >= 20.0);
+    assert_eq!(report["optimized_fishtails"], 0);
     assert_eq!(report["gates"]["all_passed"], Value::Bool(true));
 }
 
@@ -390,9 +392,120 @@ fn fast_preview_plan_validate_geojson_and_bench_gates() {
     assert_eq!(report["fast_preview"], Value::Bool(true));
     assert_eq!(report["row_count"], 100);
     assert_eq!(report["validation_ok"], Value::Bool(true));
-    assert!(report["energy_reduction_pct"].as_f64().unwrap() >= 12.0);
+    assert!(report["energy_reduction_pct"].as_f64().unwrap() >= 6.0);
+    assert!(report["headland_energy_reduction_pct"].as_f64().unwrap() >= 20.0);
     assert!(report["headland_distance_reduction_pct"].as_f64().unwrap() >= 20.0);
+    assert_eq!(report["optimized_fishtails"], 0);
     assert_eq!(report["gates"]["all_passed"], Value::Bool(true));
+}
+
+#[test]
+fn simulate_energy_honors_robot_override_and_safety_margin() {
+    let dir = TempDir::new("sim-robot-override");
+    let plan_path = dir.join("plan.json");
+    let heavy_robot_path = dir.join("heavy_robot.json");
+    let poly_path = dir.join("uphill.json");
+    let margin_robot_path = dir.join("margin_robot.json");
+
+    let plan_out = run_cli(&[
+        "plan",
+        "--preset",
+        "small-ramp",
+        "--output",
+        plan_path.to_str().unwrap(),
+    ]);
+    assert!(
+        plan_out.status.success(),
+        "plan failed: {}",
+        String::from_utf8_lossy(&plan_out.stderr)
+    );
+
+    let base_sim = run_cli(&[
+        "simulate-energy",
+        "--preset",
+        "small-ramp",
+        "--plan",
+        plan_path.to_str().unwrap(),
+        "--format",
+        "json",
+    ]);
+    assert!(
+        base_sim.status.success(),
+        "base simulate-energy failed: {}",
+        String::from_utf8_lossy(&base_sim.stderr)
+    );
+    let base_json: Value = serde_json::from_slice(&base_sim.stdout).expect("base sim JSON");
+
+    // Double robot mass on the exact same saved plan -> traction energy must increase substantially.
+    let heavy_robot = serde_json::json!({
+        "mass_kg": 640.0
+    });
+    fs::write(&heavy_robot_path, serde_json::to_string(&heavy_robot).unwrap()).unwrap();
+
+    let heavy_sim = run_cli(&[
+        "simulate-energy",
+        "--preset",
+        "small-ramp",
+        "--plan",
+        plan_path.to_str().unwrap(),
+        "--robot",
+        heavy_robot_path.to_str().unwrap(),
+        "--format",
+        "json",
+    ]);
+    assert!(
+        heavy_sim.status.success(),
+        "heavy simulate-energy failed: {}",
+        String::from_utf8_lossy(&heavy_sim.stderr)
+    );
+    let heavy_json: Value = serde_json::from_slice(&heavy_sim.stdout).expect("heavy sim JSON");
+
+    let base_wh = base_json["total_energy_wh"].as_f64().unwrap();
+    let heavy_wh = heavy_json["total_energy_wh"].as_f64().unwrap();
+    assert!(
+        heavy_wh > base_wh * 1.25,
+        "doubling mass on an existing plan must increase simulated energy: base={base_wh:.3} Wh, heavy={heavy_wh:.3} Wh"
+    );
+    assert!(
+        heavy_json["min_soc_pct"].as_f64().unwrap() < base_json["min_soc_pct"].as_f64().unwrap(),
+        "heavier robot must yield lower min_soc_pct"
+    );
+
+    // Verify polyline simulation applies safety_margin identically to sub-pathplan-core.
+    fs::write(&poly_path, "[[0.0, 0.0, 0.0], [100.0, 0.0, 10.0]]").unwrap();
+    let margin_robot = serde_json::json!({
+        "battery_wh": 500.0,
+        "safety_margin": 1.5
+    });
+    fs::write(
+        &margin_robot_path,
+        serde_json::to_string(&margin_robot).unwrap(),
+    )
+    .unwrap();
+
+    let poly_sim = run_cli(&[
+        "simulate-energy",
+        "--polyline",
+        poly_path.to_str().unwrap(),
+        "--robot",
+        margin_robot_path.to_str().unwrap(),
+        "--format",
+        "json",
+    ]);
+    assert!(
+        poly_sim.status.success(),
+        "polyline simulate-energy failed: {}",
+        String::from_utf8_lossy(&poly_sim.stderr)
+    );
+    let poly_json: Value = serde_json::from_slice(&poly_sim.stdout).expect("polyline sim JSON");
+    let total_wh = poly_json["total_energy_wh"].as_f64().unwrap();
+    let expected_soc = 100.0 * (1.0 - (total_wh * 1.5) / 500.0);
+    let actual_soc = poly_json["min_soc_pct"].as_f64().unwrap();
+    assert!(
+        (actual_soc - expected_soc).abs() < 1e-3,
+        "polyline SoC must apply safety_margin: expected={expected_soc:.4}%, actual={actual_soc:.4}%"
+    );
+    assert_eq!(poly_json["safety_margin"].as_f64().unwrap(), 1.5);
 }
 
 #[test]

@@ -444,3 +444,140 @@ fn plan_json_roundtrip_and_error_cases() {
         assert_eq!(out_len, 0);
     }
 }
+
+#[test]
+fn rejects_misaligned_pointers_and_supports_extended_config_fields() {
+    let mut robot = SubRobotProfile::from(RobotProfile::default());
+    let mut cfg = SubPlannerConfig::from(&PlannerConfig::default());
+    let headland = sample_headland();
+    let wps = sample_row_waypoints();
+    let dock = SubPoint3D {
+        x_m: -5.0,
+        y_m: -5.0,
+        z_m: 0.0,
+    };
+
+    // Unaligned non-null pointers (offset by 1 byte inside an aligned buffer) must be rejected cleanly.
+    let mut buf = [0u64; 32];
+    let unaligned_byte = unsafe { buf.as_mut_ptr().cast::<u8>().add(1) };
+    let mut plan: *mut SubMissionPlan = ptr::null_mut();
+
+    unsafe {
+        assert_eq!(
+            sub_pathplan_robot_profile_default(unaligned_byte.cast::<SubRobotProfile>()),
+            SUB_PATHPLAN_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            sub_pathplan_config_default(unaligned_byte.cast::<SubPlannerConfig>()),
+            SUB_PATHPLAN_ERR_INVALID_ARG
+        );
+
+        let misaligned_row = SubRowPolyline {
+            waypoints: unaligned_byte.cast::<SubPoint3D>(),
+            waypoint_count: 2,
+            row_id: 1,
+            width_m: 3.5,
+            passes_required: 1,
+            _reserved: [0; 3],
+        };
+        assert_eq!(
+            sub_pathplan_plan(
+                &misaligned_row,
+                1,
+                headland.as_ptr(),
+                headland.len(),
+                &dock,
+                &robot,
+                &cfg,
+                &mut plan,
+            ),
+            SUB_PATHPLAN_ERR_INVALID_ARG
+        );
+        assert!(plan.is_null());
+
+        assert_eq!(
+            sub_pathplan_plan(
+                ptr::null(),
+                0,
+                unaligned_byte.cast::<SubPoint2D>(),
+                4,
+                &dock,
+                &robot,
+                &cfg,
+                &mut plan,
+            ),
+            SUB_PATHPLAN_ERR_INVALID_ARG
+        );
+        assert!(plan.is_null());
+
+        // Extended fast-preview config fields work cleanly through C structs.
+        assert_eq!(sub_pathplan_robot_profile_default(&mut robot), SUB_PATHPLAN_OK);
+        assert_eq!(sub_pathplan_config_default(&mut cfg), SUB_PATHPLAN_OK);
+        cfg.arc_sample_step_m = 2.5;
+        cfg.turn_arc_max_step_rad = 1.0;
+        cfg.transit_sample_step_m = 50.0;
+        cfg.max_local_search_iters = 0;
+        cfg.max_seed_orders = 5;
+
+        let rows: Vec<SubRowPolyline> = wps
+            .iter()
+            .enumerate()
+            .map(|(i, pts)| SubRowPolyline {
+                waypoints: pts.as_ptr(),
+                waypoint_count: pts.len(),
+                row_id: (i + 1) as u32,
+                width_m: 3.5,
+                passes_required: 1,
+                _reserved: [0; 3],
+            })
+            .collect();
+        let rc = sub_pathplan_plan(
+            rows.as_ptr(),
+            rows.len(),
+            headland.as_ptr(),
+            headland.len(),
+            &dock,
+            &robot,
+            &cfg,
+            &mut plan,
+        );
+        assert_eq!(rc, SUB_PATHPLAN_OK, "fast config failed: {}", last_error_str());
+        assert!(!plan.is_null());
+        sub_pathplan_plan_free(plan);
+        plan = ptr::null_mut();
+
+        // Out-of-range transit_sample_step_m and turn_arc_max_step_rad are rejected.
+        cfg.transit_sample_step_m = 1e-6;
+        assert_eq!(
+            sub_pathplan_plan(
+                rows.as_ptr(),
+                rows.len(),
+                headland.as_ptr(),
+                headland.len(),
+                &dock,
+                &robot,
+                &cfg,
+                &mut plan,
+            ),
+            SUB_PATHPLAN_ERR_INVALID_ARG
+        );
+        assert!(plan.is_null());
+
+        cfg.transit_sample_step_m = 0.0;
+        cfg.turn_arc_max_step_rad = 2.0;
+        assert_eq!(
+            sub_pathplan_plan(
+                rows.as_ptr(),
+                rows.len(),
+                headland.as_ptr(),
+                headland.len(),
+                &dock,
+                &robot,
+                &cfg,
+                &mut plan,
+            ),
+            SUB_PATHPLAN_ERR_INVALID_ARG
+        );
+        assert!(plan.is_null());
+    }
+}

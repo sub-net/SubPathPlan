@@ -273,24 +273,23 @@ jobs:
           lockfile="${repo_dir}/incoming/.subpathplan-publish.lock"
 
           run_publish() {
+              imported=0
               for pkg in "sub-pathplan" "libsubpathplan${major}" "libsubpathplan-dev"; do
+                  deb="${pkg}_${ver}_${arch}.deb"
                   existing="$(reprepro --waitforlock 30 -b "${repo_dir}" list "${dist}" "${pkg}")"
                   if printf '%s\n' "${existing}" | awk -v a="${arch}" -v v="${ver}" '
                       $1 ~ ("\\|" a ":$") && $3 == v { found = 1 }
                       END { exit(found ? 0 : 1) }
                   '; then
-                      printf 'error: %s %s (%s) is already published in %s\n' "${pkg}" "${ver}" "${arch}" "${dist}" >&2
-                      exit 1
+                      printf 'info: %s %s (%s) already published in %s; skipping\n' "${pkg}" "${ver}" "${arch}" "${dist}"
+                      continue
                   fi
-              done
-
-              for deb in \
-                  "sub-pathplan_${ver}_${arch}.deb" \
-                  "libsubpathplan${major}_${ver}_${arch}.deb" \
-                  "libsubpathplan-dev_${ver}_${arch}.deb"; do
                   reprepro --waitforlock 30 -b "${repo_dir}" includedeb "${dist}" "${stage}/${deb}"
+                  imported=1
               done
-              reprepro --waitforlock 30 -b "${repo_dir}" export "${dist}"
+              if [ "${imported}" -eq 1 ]; then
+                  reprepro --waitforlock 30 -b "${repo_dir}" export "${dist}"
+              fi
           }
 
           if command -v flock >/dev/null 2>&1; then

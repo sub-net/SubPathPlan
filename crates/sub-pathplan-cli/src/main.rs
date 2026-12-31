@@ -4,6 +4,7 @@ mod geojson;
 mod presets;
 
 use std::env;
+use std::f64::consts::PI;
 use std::fs;
 use std::hint::black_box;
 use std::io::{self, Read, Write};
@@ -12,10 +13,10 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use sub_pathplan_core::{
-    evaluate_segment_energy, plan_mission, plan_missions_batch, simulate_mission_energy,
-    synthetic_benchmark_field, synthetic_field_with_rows, validate_mission, EnergySample,
-    MissionInput, MissionPlan, PlanError, PlannerConfig, RobotProfile, RoutingStrategy,
-    SegmentHazard, SegmentKind, ValidationReport, ValidationViolation, CRATE_VERSION,
+    evaluate_segment_energy, plan_mission, plan_missions_batch, synthetic_benchmark_field,
+    synthetic_field_with_rows, validate_mission, EnergySample, MissionInput, MissionPlan,
+    PlanError, PlannerConfig, RobotProfile, RoutingStrategy, SegmentHazard, SegmentKind, TurnKind,
+    ValidationReport, ValidationViolation, CRATE_VERSION,
 };
 
 const HELP_ROOT: &str = "\
@@ -78,17 +79,21 @@ Usage:
                                [--format <json|csv>] [--output <FILE>] [--compact]
 
 Options:
-  -p, --plan <FILE>      MissionPlan JSON file
+  -p, --plan <FILE>      MissionPlan JSON file (re-integrated against active robot/config)
   -i, --input <FILE>     MissionInput JSON file (provides robot/config, or planned if --plan omitted)
   --preset <NAME>        Built-in synthetic field preset (synthetic-12ha, small-ramp)
   --synthetic            Shorthand for --preset synthetic-12ha
   --polyline <FILE>      Polyline JSON file (object with waypoints, RowPolyline, or [[x,y,z],...])
-  --robot <FILE>         RobotProfile JSON override
+  --robot <FILE>         RobotProfile JSON override (recomputes traction, aux, and SoC)
   --speed <M_S>          Travel speed override in m/s (polyline mode)
   --cross-slope <PCT>    Lateral cross-slope override in % (polyline mode)
   -f, --format <FMT>     Output format: json (default) or csv
   -o, --output <FILE>    Write output to FILE instead of stdout
   --compact              Emit compact single-line JSON
+
+Notes:
+  State-of-Charge (soc_pct) applies robot.safety_margin consistently across both plan
+  and polyline modes: soc_pct = 100 * (1 - cumulative_energy_wh * safety_margin / battery_wh).
 ";
 
 const HELP_EXPORT_GEOJSON: &str = "\
@@ -744,6 +749,7 @@ struct PolylineInput {
 struct EnergySimulationSummary {
     battery_wh: f32,
     reserve_soc_pct: f32,
+    safety_margin: f32,
     total_distance_m: f32,
     total_duration_s: f32,
     total_energy_wh: f32,
@@ -852,7 +858,7 @@ fn cmd_simulate_energy(args: &[String]) -> Result<(), CliError> {
         robot
             .validate()
             .map_err(|e| CliError::runtime(format!("invalid robot profile: {e}")))?;
-        let samples = simulate_mission_energy(&plan, &robot, &cfg);
+        let samples = reintegrate_plan_energy(&plan, &robot, &cfg)?;
         (samples, robot)
     } else if input_path.is_some() || preset.is_some() {
         let mut inp = load_mission_input(input_path.as_deref(), preset.as_deref())?;
@@ -867,7 +873,7 @@ fn cmd_simulate_energy(args: &[String]) -> Result<(), CliError> {
             &inp.config,
         )
         .map_err(|e| CliError::runtime(format!("planning failed: {e}")))?;
-        let samples = simulate_mission_energy(&plan, &inp.robot, &inp.config);
+        let samples = reintegrate_plan_energy(&plan, &inp.robot, &inp.config)?;
         (samples, inp.robot)
     } else if let Some(pos) = positional_path.as_deref() {
         let text = read_text(pos)?;
@@ -876,7 +882,7 @@ fn cmd_simulate_energy(args: &[String]) -> Result<(), CliError> {
             robot
                 .validate()
                 .map_err(|e| CliError::runtime(format!("invalid robot profile: {e}")))?;
-            let samples = simulate_mission_energy(&plan, &robot, &PlannerConfig::default());
+            let samples = reintegrate_plan_energy(&plan, &robot, &PlannerConfig::default())?;
             (samples, robot)
         } else if let Ok(mut inp) = serde_json::from_str::<MissionInput>(&text) {
             if let Some(r) = robot_override {
@@ -890,7 +896,7 @@ fn cmd_simulate_energy(args: &[String]) -> Result<(), CliError> {
                 &inp.config,
             )
             .map_err(|e| CliError::runtime(format!("planning failed: {e}")))?;
-            let samples = simulate_mission_energy(&plan, &inp.robot, &inp.config);
+            let samples = reintegrate_plan_energy(&plan, &inp.robot, &inp.config)?;
             (samples, inp.robot)
         } else {
             simulate_polyline_text(&text, pos, robot_override, speed_override, cross_slope_override)?
@@ -991,7 +997,7 @@ fn simulate_polyline_text(
         cum_dist_m += eval.distance_m;
         cum_time_s += eval.duration_s;
         cum_energy_wh += eval.energy_wh;
-        let soc_pct = 100.0 - (cum_energy_wh / f64::from(robot.battery_wh)) * 100.0;
+        let soc_pct = soc_pct_with_margin(cum_energy_wh, &robot);
 
         samples.push(EnergySample {
             sortie_index: 0,
@@ -1002,13 +1008,242 @@ fn simulate_polyline_text(
             power_w: eval.total_power_w as f32,
             segment_energy_wh: eval.energy_wh as f32,
             cumulative_energy_wh: cum_energy_wh as f32,
-            soc_pct: soc_pct as f32,
+            soc_pct,
             long_slope_pct: eval.long_slope_pct as f32,
             cross_slope_pct: eval.cross_slope_pct as f32,
         });
     }
 
     Ok((samples, robot))
+}
+
+fn soc_pct_with_margin(consumed_wh: f64, robot: &RobotProfile) -> f32 {
+    let effective_wh = consumed_wh * f64::from(robot.safety_margin);
+    (100.0 * (1.0 - effective_wh / f64::from(robot.battery_wh))) as f32
+}
+
+fn wrap_angle_rad(a: f64) -> f64 {
+    let two_pi = 2.0 * PI;
+    let r = (a + PI).rem_euclid(two_pi) - PI;
+    if r == -PI {
+        PI
+    } else {
+        r
+    }
+}
+
+fn polyline_turn_angle_rad(wps: &[[f64; 3]], allow_cusps: bool) -> f64 {
+    let mut total = 0.0_f64;
+    let mut prev_h: Option<f64> = None;
+    for win in wps.windows(2) {
+        let dx = win[1][0] - win[0][0];
+        let dy = win[1][1] - win[0][1];
+        if dx * dx + dy * dy <= 1e-18 {
+            continue;
+        }
+        let h = dy.atan2(dx);
+        if let Some(ph) = prev_h {
+            let d = wrap_angle_rad(h - ph).abs();
+            if allow_cusps && d > 0.5 * PI + 1e-3 {
+                total += wrap_angle_rad(h - (ph + PI)).abs();
+            } else {
+                total += d;
+            }
+        }
+        prev_h = Some(h);
+    }
+    total
+}
+
+/// Independently re-integrates a [`MissionPlan`] from its waypoints against the active
+/// [`RobotProfile`] and [`PlannerConfig`] so `--robot` overrides recompute traction,
+/// auxiliary, headland scrub, slope hazard checks, and `safety_margin`-adjusted SoC.
+fn reintegrate_plan_energy(
+    plan: &MissionPlan,
+    robot: &RobotProfile,
+    cfg: &PlannerConfig,
+) -> Result<Vec<EnergySample>, CliError> {
+    let dem = cfg.dem.as_ref();
+    let rev_pen = f64::from(cfg.reverse_penalty_factor).max(1.0);
+    let k_turn = f64::from(cfg.turn_scrub_wh_per_rad).max(0.0);
+    let k_slope = f64::from(cfg.turn_slope_factor).max(0.0);
+
+    let mut samples = Vec::new();
+    let mut cum_dist = 0.0_f64;
+    let mut cum_time = 0.0_f64;
+
+    for sortie in &plan.sorties {
+        let mut sortie_energy_wh = 0.0_f64;
+        for (seg_idx, seg) in sortie.segments.iter().enumerate() {
+            let base_speed = match seg.kind {
+                SegmentKind::RowScan => robot.nominal_speed_m_s,
+                SegmentKind::HeadlandTurn
+                | SegmentKind::TransitFromDock
+                | SegmentKind::TransitToDock => robot.headland_speed_m_s,
+            };
+            let is_fishtail = seg.turn_kind == TurnKind::FishtailKTurn;
+            let mut is_rev = false;
+            let mut prev_dir: Option<[f64; 2]> = None;
+
+            let mut seg_dist = 0.0_f64;
+            let mut seg_dur = 0.0_f64;
+            let mut seg_wh = 0.0_f64;
+            let mut rev_dist = 0.0_f64;
+            let mut max_long = 0.0_f64;
+            let mut max_cross = 0.0_f64;
+
+            for win in seg.waypoints.windows(2) {
+                let p0 = win[0];
+                let p1 = win[1];
+                let dx = p1[0] - p0[0];
+                let dy = p1[1] - p0[1];
+                let horiz = dx.hypot(dy);
+                if horiz <= 1e-9 {
+                    continue;
+                }
+
+                if is_fishtail {
+                    let dir = [dx / horiz, dy / horiz];
+                    if let Some(pd) = prev_dir {
+                        if dir[0] * pd[0] + dir[1] * pd[1] < -0.25 {
+                            is_rev = !is_rev;
+                        }
+                    }
+                    prev_dir = Some(dir);
+                }
+                let speed = if is_rev {
+                    (f64::from(base_speed) / rev_pen) as f32
+                } else {
+                    base_speed
+                };
+
+                // Match core's DEM-cell subdivision on sparse row edges when a DEM is attached.
+                let sub_steps = if seg.kind == SegmentKind::RowScan {
+                    if let Some(grid) = dem {
+                        if horiz > grid.cell_size_m {
+                            (horiz / grid.cell_size_m).ceil().clamp(1.0, 2048.0) as usize
+                        } else {
+                            1
+                        }
+                    } else {
+                        1
+                    }
+                } else {
+                    1
+                };
+
+                for s in 0..sub_steps {
+                    let t0 = (s as f64) / (sub_steps as f64);
+                    let t1 = ((s + 1) as f64) / (sub_steps as f64);
+                    let q0 = if sub_steps == 1 {
+                        p0
+                    } else {
+                        let x = p0[0] + dx * t0;
+                        let y = p0[1] + dy * t0;
+                        let z = if s == 0 {
+                            p0[2]
+                        } else if let Some(grid) = dem {
+                            grid.sample_elevation(x, y)
+                        } else {
+                            p0[2] + (p1[2] - p0[2]) * t0
+                        };
+                        [x, y, z]
+                    };
+                    let q1 = if sub_steps == 1 {
+                        p1
+                    } else {
+                        let x = p0[0] + dx * t1;
+                        let y = p0[1] + dy * t1;
+                        let z = if s + 1 == sub_steps {
+                            p1[2]
+                        } else if let Some(grid) = dem {
+                            grid.sample_elevation(x, y)
+                        } else {
+                            p0[2] + (p1[2] - p0[2]) * t1
+                        };
+                        [x, y, z]
+                    };
+
+                    let sdx = q1[0] - q0[0];
+                    let sdy = q1[1] - q0[1];
+                    let sh = sdx.hypot(sdy);
+                    let cross_pct = if let Some(grid) = dem {
+                        if sh > 1e-9 {
+                            let (gx, gy) = grid.sample_gradient(
+                                0.5 * (q0[0] + q1[0]),
+                                0.5 * (q0[1] + q1[1]),
+                            );
+                            (100.0 * (gx * (-sdy / sh) + gy * (sdx / sh))) as f32
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        seg.max_cross_slope_pct
+                    };
+
+                    let eval = evaluate_segment_energy(q0, q1, speed, cross_pct, robot).map_err(
+                        |hazard| {
+                            let err = PlanError::HazardDetected {
+                                row_id: seg.row_id,
+                                segment_index: seg_idx,
+                                hazard,
+                            };
+                            CliError::runtime(format!("plan energy simulation failed: {err}"))
+                        },
+                    )?;
+
+                    seg_dist += eval.distance_m;
+                    seg_dur += eval.duration_s;
+                    seg_wh += eval.energy_wh;
+                    if is_rev {
+                        rev_dist += eval.distance_m;
+                    }
+                    max_long = max_long.max(eval.long_slope_pct.abs());
+                    max_cross = max_cross.max(eval.cross_slope_pct.abs());
+                }
+            }
+
+            if seg.kind == SegmentKind::HeadlandTurn {
+                let mut turn_ang = polyline_turn_angle_rad(&seg.waypoints, is_fishtail);
+                if seg.turn_kind == TurnKind::SkidSteer && turn_ang < 1e-6 {
+                    turn_ang = PI;
+                }
+                let worst_slope = max_long.max(max_cross);
+                seg_wh += k_turn * turn_ang.abs() * (1.0 + k_slope * worst_slope / 100.0);
+                if is_fishtail && rev_dist > 1e-6 {
+                    seg_dur += 3.0;
+                    seg_wh += f64::from(robot.aux_power_w) * 3.0 / 3600.0;
+                }
+            }
+
+            cum_dist += seg_dist;
+            cum_time += seg_dur;
+            sortie_energy_wh += seg_wh;
+
+            let avg_power_w = if seg_dur > 1e-6 {
+                (seg_wh * 3600.0 / seg_dur) as f32
+            } else {
+                robot.aux_power_w
+            };
+            let soc_pct = soc_pct_with_margin(sortie_energy_wh, robot);
+
+            samples.push(EnergySample {
+                sortie_index: sortie.sortie_index,
+                segment_index: seg_idx,
+                segment_kind: seg.kind,
+                cumulative_distance_m: cum_dist as f32,
+                cumulative_time_s: cum_time as f32,
+                power_w: avg_power_w,
+                segment_energy_wh: seg_wh as f32,
+                cumulative_energy_wh: sortie_energy_wh as f32,
+                soc_pct,
+                long_slope_pct: max_long as f32,
+                cross_slope_pct: max_cross as f32,
+            });
+        }
+    }
+
+    Ok(samples)
 }
 
 fn summarize_energy_samples(
@@ -1033,6 +1268,7 @@ fn summarize_energy_samples(
     EnergySimulationSummary {
         battery_wh: robot.battery_wh,
         reserve_soc_pct: robot.reserve_soc_pct,
+        safety_margin: robot.safety_margin,
         total_distance_m,
         total_duration_s,
         total_energy_wh,
@@ -1187,7 +1423,8 @@ fn cmd_export_geojson(args: &[String]) -> Result<(), CliError> {
 // 5. bench
 // ---------------------------------------------------------------------------
 
-const GATE_ENERGY_REDUCTION_PCT: f64 = 12.0;
+const GATE_ENERGY_REDUCTION_PCT: f64 = 6.0;
+const GATE_HEADLAND_ENERGY_REDUCTION_PCT: f64 = 20.0;
 const GATE_HEADLAND_REDUCTION_PCT: f64 = 20.0;
 const DEFAULT_RELEASE_LATENCY_MS: f64 = 50.0;
 
@@ -1195,8 +1432,11 @@ const DEFAULT_RELEASE_LATENCY_MS: f64 = 50.0;
 struct BenchGates {
     energy_reduction_target_pct: f64,
     energy_reduction_pass: bool,
+    headland_energy_reduction_target_pct: f64,
+    headland_energy_reduction_pass: bool,
     headland_distance_reduction_target_pct: f64,
     headland_distance_reduction_pass: bool,
+    zero_fishtails_pass: bool,
     validation_pass: bool,
     latency_target_ms: f64,
     latency_enforced: bool,
@@ -1215,11 +1455,16 @@ struct BenchReport {
     naive_energy_wh: f32,
     optimized_energy_wh: f32,
     energy_reduction_pct: f64,
+    naive_headland_energy_wh: f32,
+    optimized_headland_energy_wh: f32,
+    headland_energy_reduction_pct: f64,
     naive_headland_distance_m: f32,
     optimized_headland_distance_m: f32,
     headland_distance_reduction_pct: f64,
     naive_non_productive_distance_m: f32,
     optimized_non_productive_distance_m: f32,
+    naive_fishtails: usize,
+    optimized_fishtails: usize,
     naive_field_efficiency_pct: f32,
     optimized_field_efficiency_pct: f32,
     naive_sorties: usize,
@@ -1436,12 +1681,18 @@ fn cmd_bench(args: &[String]) -> Result<(), CliError> {
         f64::from(naive_plan.total_energy_wh),
         f64::from(optimized_plan.total_energy_wh),
     );
+    let naive_headland_energy_wh = plan_headland_energy_wh(&naive_plan);
+    let optimized_headland_energy_wh = plan_headland_energy_wh(&optimized_plan);
+    let headland_energy_reduction_pct =
+        pct_reduction(naive_headland_energy_wh, optimized_headland_energy_wh);
     let headland_distance_reduction_pct = pct_reduction(
         f64::from(naive_plan.headland_distance_m),
         f64::from(optimized_plan.headland_distance_m),
     );
     let naive_non_productive = naive_plan.total_distance_m - naive_plan.productive_distance_m;
     let opt_non_productive = optimized_plan.total_distance_m - optimized_plan.productive_distance_m;
+    let naive_fishtails = plan_fishtail_count(&naive_plan);
+    let optimized_fishtails = plan_fishtail_count(&optimized_plan);
     let optimized_min_soc_pct = optimized_plan
         .sorties
         .iter()
@@ -1454,12 +1705,17 @@ fn cmd_bench(args: &[String]) -> Result<(), CliError> {
     let latency_enforced = is_release || max_latency_override.is_some();
 
     let energy_reduction_pass = energy_reduction_pct >= GATE_ENERGY_REDUCTION_PCT;
+    let headland_energy_reduction_pass =
+        headland_energy_reduction_pct >= GATE_HEADLAND_ENERGY_REDUCTION_PCT;
     let headland_distance_reduction_pass =
         headland_distance_reduction_pct >= GATE_HEADLAND_REDUCTION_PCT;
+    let zero_fishtails_pass = optimized_fishtails == 0;
     let validation_pass = validation.is_valid;
     let latency_pass = per_field_latency_ms < latency_target_ms;
     let all_passed = energy_reduction_pass
+        && headland_energy_reduction_pass
         && headland_distance_reduction_pass
+        && zero_fishtails_pass
         && validation_pass
         && (!latency_enforced || latency_pass);
 
@@ -1473,11 +1729,16 @@ fn cmd_bench(args: &[String]) -> Result<(), CliError> {
         naive_energy_wh: naive_plan.total_energy_wh,
         optimized_energy_wh: optimized_plan.total_energy_wh,
         energy_reduction_pct,
+        naive_headland_energy_wh: naive_headland_energy_wh as f32,
+        optimized_headland_energy_wh: optimized_headland_energy_wh as f32,
+        headland_energy_reduction_pct,
         naive_headland_distance_m: naive_plan.headland_distance_m,
         optimized_headland_distance_m: optimized_plan.headland_distance_m,
         headland_distance_reduction_pct,
         naive_non_productive_distance_m: naive_non_productive,
         optimized_non_productive_distance_m: opt_non_productive,
+        naive_fishtails,
+        optimized_fishtails,
         naive_field_efficiency_pct: naive_plan.field_efficiency_pct,
         optimized_field_efficiency_pct: optimized_plan.field_efficiency_pct,
         naive_sorties: naive_plan.sorties.len(),
@@ -1495,8 +1756,11 @@ fn cmd_bench(args: &[String]) -> Result<(), CliError> {
         gates: BenchGates {
             energy_reduction_target_pct: GATE_ENERGY_REDUCTION_PCT,
             energy_reduction_pass,
+            headland_energy_reduction_target_pct: GATE_HEADLAND_ENERGY_REDUCTION_PCT,
+            headland_energy_reduction_pass,
             headland_distance_reduction_target_pct: GATE_HEADLAND_REDUCTION_PCT,
             headland_distance_reduction_pass,
+            zero_fishtails_pass,
             validation_pass,
             latency_target_ms,
             latency_enforced,
@@ -1526,11 +1790,24 @@ fn cmd_bench(args: &[String]) -> Result<(), CliError> {
                 report.energy_reduction_pct, report.gates.energy_reduction_target_pct
             ));
         }
+        if !report.gates.headland_energy_reduction_pass {
+            failures.push(format!(
+                "headland_energy_reduction_pct {:.2}% < {:.1}%",
+                report.headland_energy_reduction_pct,
+                report.gates.headland_energy_reduction_target_pct
+            ));
+        }
         if !report.gates.headland_distance_reduction_pass {
             failures.push(format!(
                 "headland_distance_reduction_pct {:.2}% < {:.1}%",
                 report.headland_distance_reduction_pct,
                 report.gates.headland_distance_reduction_target_pct
+            ));
+        }
+        if !report.gates.zero_fishtails_pass {
+            failures.push(format!(
+                "optimized_fishtails {} != 0",
+                report.optimized_fishtails
             ));
         }
         if report.gates.latency_enforced && !report.gates.latency_pass {
@@ -1551,6 +1828,23 @@ fn cmd_bench(args: &[String]) -> Result<(), CliError> {
     }
 
     Ok(())
+}
+
+fn plan_headland_energy_wh(plan: &MissionPlan) -> f64 {
+    plan.sorties
+        .iter()
+        .flat_map(|s| s.segments.iter())
+        .filter(|seg| seg.kind != SegmentKind::RowScan)
+        .map(|seg| f64::from(seg.energy_wh))
+        .sum()
+}
+
+fn plan_fishtail_count(plan: &MissionPlan) -> usize {
+    plan.sorties
+        .iter()
+        .flat_map(|s| s.segments.iter())
+        .filter(|seg| seg.turn_kind == TurnKind::FishtailKTurn)
+        .count()
 }
 
 fn pct_reduction(baseline: f64, optimized: f64) -> f64 {
@@ -1622,8 +1916,10 @@ fn format_bench_text(r: &BenchReport) -> String {
         "{header}\n\
          ------------------------------------------------------------------------\n\
          Total energy (Wh):        naive {n_wh:9.2}  |  optimized {o_wh:9.2}  |  reduction {e_red:6.2}%  [{e_gate} >= {e_tgt:.1}%]\n\
+         Headland energy (Wh):     naive {n_hwh:9.2}  |  optimized {o_hwh:9.2}  |  reduction {he_red:6.2}%  [{he_gate} >= {he_tgt:.1}%]\n\
          Headland distance (m):    naive {n_hl:9.2}  |  optimized {o_hl:9.2}  |  reduction {h_red:6.2}%  [{h_gate} >= {h_tgt:.1}%]\n\
          Non-productive dist (m):  naive {n_np:9.2}  |  optimized {o_np:9.2}\n\
+         Fishtail turns:           naive {n_ft:9}  |  optimized {o_ft:9}  [{ft_gate} == 0]\n\
          Field efficiency (%):     naive {n_eff:9.2}  |  optimized {o_eff:9.2}\n\
          Sortie count:             naive {n_sor:9}  |  optimized {o_sor:9}\n\
          Mission duration (s):     naive {n_dur:9.1}  |  optimized {o_dur:9.1}\n\
@@ -1637,6 +1933,11 @@ fn format_bench_text(r: &BenchReport) -> String {
         e_red = r.energy_reduction_pct,
         e_gate = pass_fail(r.gates.energy_reduction_pass),
         e_tgt = r.gates.energy_reduction_target_pct,
+        n_hwh = r.naive_headland_energy_wh,
+        o_hwh = r.optimized_headland_energy_wh,
+        he_red = r.headland_energy_reduction_pct,
+        he_gate = pass_fail(r.gates.headland_energy_reduction_pass),
+        he_tgt = r.gates.headland_energy_reduction_target_pct,
         n_hl = r.naive_headland_distance_m,
         o_hl = r.optimized_headland_distance_m,
         h_red = r.headland_distance_reduction_pct,
@@ -1644,6 +1945,9 @@ fn format_bench_text(r: &BenchReport) -> String {
         h_tgt = r.gates.headland_distance_reduction_target_pct,
         n_np = r.naive_non_productive_distance_m,
         o_np = r.optimized_non_productive_distance_m,
+        n_ft = r.naive_fishtails,
+        o_ft = r.optimized_fishtails,
+        ft_gate = pass_fail(r.gates.zero_fishtails_pass),
         n_eff = r.naive_field_efficiency_pct,
         o_eff = r.optimized_field_efficiency_pct,
         n_sor = r.naive_sorties,

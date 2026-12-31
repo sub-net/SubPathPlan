@@ -1,6 +1,6 @@
 use alloc::vec::Vec;
 
-use crate::math::{fabs, fabs_f32, sqrt, sqrt_x4_f32, sqrt_x8_f32};
+use crate::math::{ceil, fabs, fabs_f32, sqrt, sqrt_f32, sqrt_x4_f32, sqrt_x8_f32};
 use crate::types::{
     DemGrid, EnergySample, MissionPlan, PlannerConfig, RobotProfile, SegmentEnergy, SegmentHazard,
     GRAVITY_M_S2,
@@ -109,8 +109,307 @@ pub(crate) struct PolylineEval {
     pub(crate) max_cross: f64,
 }
 
+/// Maximum subdivision steps per polyline edge to guard against extreme inputs.
+const MAX_SUBDIV_PER_EDGE: usize = 100_000;
+
+/// Evaluates BOTH Forward (`p0 -> p1`) and Reverse (`p1 -> p0`) traversals of a single edge
+/// longer than `dem.cell_size_m`, subdividing at DEM cell scale (`ceil(ds_horiz / cell_size_m)`)
+/// in 8-wide relative-`f32` SIMD so intervening DEM ridges/troughs and cross-slopes are never
+/// missed. Endpoints preserve supplied `p0[2]`/`p1[2]` while interior heights track DEM relief.
+#[inline(always)]
+fn eval_edge_dem_subdivided_both_dirs(
+    p0: [f64; 3],
+    p1: [f64; 3],
+    speed_m_s: f32,
+    dem: &DemGrid,
+    robot: &RobotProfile,
+) -> Result<(PolylineEval, PolylineEval), SegmentHazard> {
+    let dx_tot = p1[0] - p0[0];
+    let dy_tot = p1[1] - p0[1];
+    let d_horiz = sqrt(dx_tot * dx_tot + dy_tot * dy_tot);
+    if d_horiz <= 1e-12 {
+        let f = evaluate_segment_energy(p0, p1, speed_m_s, 0.0, robot)?;
+        let r = evaluate_segment_energy(p1, p0, speed_m_s, 0.0, robot)?;
+        return Ok((
+            PolylineEval {
+                dist: f.distance_m,
+                dur: f.duration_s,
+                wh: f.energy_wh,
+                max_long: fabs(f.long_slope_pct),
+                max_cross: fabs(f.cross_slope_pct),
+            },
+            PolylineEval {
+                dist: r.distance_m,
+                dur: r.duration_s,
+                wh: r.energy_wh,
+                max_long: fabs(r.long_slope_pct),
+                max_cross: fabs(r.cross_slope_pct),
+            },
+        ));
+    }
+
+    let n = (ceil(d_horiz / dem.cell_size_m.max(0.05)) as usize).clamp(1, MAX_SUBDIV_PER_EDGE);
+    let ux = (dx_tot / d_horiz) as f32;
+    let uy = (dy_tot / d_horiz) as f32;
+    let ds_horiz = (d_horiz / (n as f64)) as f32;
+    let inv_ds_horiz = 1.0_f32 / ds_horiz;
+    let ds_h2 = ds_horiz * ds_horiz;
+    let dx_step = (dx_tot / (n as f64)) as f32;
+    let dy_step = (dy_tot / (n as f64)) as f32;
+
+    let c_rr = robot.rolling_coeff;
+    let v = speed_m_s.max(1e-6);
+    let inv_v = 1.0_f32 / v;
+    let inv_drive = 1.0_f32 / robot.drive_efficiency;
+    let regen = robot.regen_efficiency;
+    let aux = robot.aux_power_w;
+    let mg_v = robot.mass_kg * (GRAVITY_M_S2 as f32) * v;
+    let inv_3600 = 1.0_f32 / 3600.0;
+    let inv_v_3600 = inv_v * inv_3600;
+    let max_long_lim = robot.max_long_slope_pct + 1e-5;
+    let max_cross_lim = robot.max_cross_slope_pct + 1e-5;
+
+    let oe = dem.origin_east_m;
+    let on = dem.origin_north_m;
+    let ax_rel = (p0[0] - oe) as f32;
+    let ay_rel = (p0[1] - on) as f32;
+
+    // Linear endpoint-offset adjustment so supplied `p0[2]`/`p1[2]` are preserved exactly while
+    // interior DEM relief (`dem(x,y) - lerp(dem0, dem1, t)`) is captured faithfully.
+    let (dem_z0, gx0, gy0) = dem.sample_elev_and_grad_f32(ax_rel, ay_rel);
+    let (dem_z1, _, _) = dem.sample_elev_and_grad_f32((p1[0] - oe) as f32, (p1[1] - on) as f32);
+    let off0 = p0[2] - (dem_z0 as f64);
+    let off1 = p1[2] - (dem_z1 as f64);
+    let doff_step = ((off1 - off0) / (n as f64)) as f32;
+    let z_ref = p0[2];
+    let ez_end = (p1[2] - z_ref) as f32;
+    let dem_base_shift = (dem_z0 as f64 - z_ref + off0) as f32; // = 0.0
+
+    let mut prev_z = 0.0_f32;
+    let mut prev_gx = gx0;
+    let mut prev_gy = gy0;
+
+    let mut total_dist = 0.0_f64;
+    let mut total_dur = 0.0_f64;
+    let mut total_fwd_wh = 0.0_f64;
+    let mut total_rev_wh = 0.0_f64;
+    let mut max_long = 0.0_f32;
+    let mut max_cross = 0.0_f32;
+
+    let mut v_dist = [0.0_f32; 8];
+    let mut v_fwd = [0.0_f32; 8];
+    let mut v_rev = [0.0_f32; 8];
+    let mut v_ml = [0.0_f32; 8];
+    let mut v_mc = [0.0_f32; 8];
+
+    let mut k = 1usize;
+    while k + 7 <= n {
+        let kf0 = k as f32;
+        let xs = [
+            ax_rel + kf0 * dx_step,
+            ax_rel + (kf0 + 1.0) * dx_step,
+            ax_rel + (kf0 + 2.0) * dx_step,
+            ax_rel + (kf0 + 3.0) * dx_step,
+            ax_rel + (kf0 + 4.0) * dx_step,
+            ax_rel + (kf0 + 5.0) * dx_step,
+            ax_rel + (kf0 + 6.0) * dx_step,
+            ax_rel + (kf0 + 7.0) * dx_step,
+        ];
+        let ys = [
+            ay_rel + kf0 * dy_step,
+            ay_rel + (kf0 + 1.0) * dy_step,
+            ay_rel + (kf0 + 2.0) * dy_step,
+            ay_rel + (kf0 + 3.0) * dy_step,
+            ay_rel + (kf0 + 4.0) * dy_step,
+            ay_rel + (kf0 + 5.0) * dy_step,
+            ay_rel + (kf0 + 6.0) * dy_step,
+            ay_rel + (kf0 + 7.0) * dy_step,
+        ];
+        let (gzs, gxs, gys) = dem.sample_elev_and_grad_x8_f32(xs, ys);
+        let mut zs = [0.0_f32; 8];
+        for lane in 0..8 {
+            zs[lane] = (gzs[lane] - dem_z0) + dem_base_shift + (kf0 + lane as f32) * doff_step;
+        }
+        if k + 7 == n {
+            zs[7] = ez_end;
+        }
+        let z_prevs = [prev_z, zs[0], zs[1], zs[2], zs[3], zs[4], zs[5], zs[6]];
+        let gx_prevs = [
+            prev_gx, gxs[0], gxs[1], gxs[2], gxs[3], gxs[4], gxs[5], gxs[6],
+        ];
+        let gy_prevs = [
+            prev_gy, gys[0], gys[1], gys[2], gys[3], gys[4], gys[5], gys[6],
+        ];
+        let mut dzs = [0.0_f32; 8];
+        let mut ds2 = [0.0_f32; 8];
+        for lane in 0..8 {
+            let dz = zs[lane] - z_prevs[lane];
+            dzs[lane] = dz;
+            ds2[lane] = ds_h2 + dz * dz;
+        }
+        let dss = sqrt_x8_f32(ds2);
+        let mut flag = false;
+        for lane in 0..8 {
+            let dz = dzs[lane];
+            let long_pct = 100.0_f32 * dz * inv_ds_horiz;
+            let gx = 0.5_f32 * (gx_prevs[lane] + gxs[lane]);
+            let gy = 0.5_f32 * (gy_prevs[lane] + gys[lane]);
+            let cross_pct = 100.0_f32 * (gx * (-uy) + gy * ux);
+            let abs_l = fabs_f32(long_pct);
+            let abs_c = fabs_f32(cross_pct);
+            let ok = (abs_l <= max_long_lim) & (abs_c <= max_cross_lim);
+            flag |= !ok;
+            let ds = dss[lane];
+            let inv_ds = 1.0_f32 / ds;
+            let roll_t = c_rr * (ds_horiz * inv_ds);
+            let grade_t = dz * inv_ds;
+            let p_fwd = mg_v * (roll_t + grade_t);
+            let p_rev = mg_v * (roll_t - grade_t);
+            let pd_fwd = if p_fwd >= 0.0 {
+                p_fwd * inv_drive
+            } else {
+                p_fwd * regen
+            };
+            let pd_rev = if p_rev >= 0.0 {
+                p_rev * inv_drive
+            } else {
+                p_rev * regen
+            };
+            let dur_h = ds * inv_v_3600;
+            v_dist[lane] += ds;
+            v_fwd[lane] += (pd_fwd + aux).max(0.0) * dur_h;
+            v_rev[lane] += (pd_rev + aux).max(0.0) * dur_h;
+            if abs_l > v_ml[lane] {
+                v_ml[lane] = abs_l;
+            }
+            if abs_c > v_mc[lane] {
+                v_mc[lane] = abs_c;
+            }
+        }
+        if flag {
+            for lane in 0..8 {
+                let long_pct = 100.0_f32 * dzs[lane] * inv_ds_horiz;
+                let gx = 0.5_f32 * (gx_prevs[lane] + gxs[lane]);
+                let gy = 0.5_f32 * (gy_prevs[lane] + gys[lane]);
+                let cross_pct = 100.0_f32 * (gx * (-uy) + gy * ux);
+                if fabs_f32(long_pct) > max_long_lim || fabs_f32(cross_pct) > max_cross_lim {
+                    return Err(SegmentHazard::SlopeExceeded {
+                        long_slope_pct: long_pct,
+                        max_long_slope_pct: robot.max_long_slope_pct,
+                        cross_slope_pct: cross_pct,
+                        max_cross_slope_pct: robot.max_cross_slope_pct,
+                    });
+                }
+            }
+        }
+        prev_z = zs[7];
+        prev_gx = gxs[7];
+        prev_gy = gys[7];
+        k += 8;
+    }
+
+    let s_sum = ((v_dist[0] + v_dist[1]) + (v_dist[2] + v_dist[3]))
+        + ((v_dist[4] + v_dist[5]) + (v_dist[6] + v_dist[7]));
+    total_dist += s_sum as f64;
+    total_dur += (s_sum as f64) / (v as f64);
+    total_fwd_wh += (((v_fwd[0] + v_fwd[1]) + (v_fwd[2] + v_fwd[3]))
+        + ((v_fwd[4] + v_fwd[5]) + (v_fwd[6] + v_fwd[7]))) as f64;
+    total_rev_wh += (((v_rev[0] + v_rev[1]) + (v_rev[2] + v_rev[3]))
+        + ((v_rev[4] + v_rev[5]) + (v_rev[6] + v_rev[7]))) as f64;
+    max_long = max_long.max(
+        v_ml[0]
+            .max(v_ml[1])
+            .max(v_ml[2].max(v_ml[3]))
+            .max(v_ml[4].max(v_ml[5]).max(v_ml[6].max(v_ml[7]))),
+    );
+    max_cross = max_cross.max(
+        v_mc[0]
+            .max(v_mc[1])
+            .max(v_mc[2].max(v_mc[3]))
+            .max(v_mc[4].max(v_mc[5]).max(v_mc[6].max(v_mc[7]))),
+    );
+
+    while k <= n {
+        let kf = k as f32;
+        let x = ax_rel + kf * dx_step;
+        let y = ay_rel + kf * dy_step;
+        let (gz, gx_cur, gy_cur) = dem.sample_elev_and_grad_f32(x, y);
+        let z = if k == n {
+            ez_end
+        } else {
+            (gz - dem_z0) + dem_base_shift + kf * doff_step
+        };
+        let dz = z - prev_z;
+        let long_pct = 100.0_f32 * dz * inv_ds_horiz;
+        let gx = 0.5_f32 * (prev_gx + gx_cur);
+        let gy = 0.5_f32 * (prev_gy + gy_cur);
+        let cross_pct = 100.0_f32 * (gx * (-uy) + gy * ux);
+        let abs_l = fabs_f32(long_pct);
+        let abs_c = fabs_f32(cross_pct);
+        if abs_l > max_long_lim || abs_c > max_cross_lim {
+            return Err(SegmentHazard::SlopeExceeded {
+                long_slope_pct: long_pct,
+                max_long_slope_pct: robot.max_long_slope_pct,
+                cross_slope_pct: cross_pct,
+                max_cross_slope_pct: robot.max_cross_slope_pct,
+            });
+        }
+        let ds = sqrt_f32(ds_h2 + dz * dz);
+        let inv_ds = 1.0_f32 / ds;
+        let roll_t = c_rr * (ds_horiz * inv_ds);
+        let grade_t = dz * inv_ds;
+        let p_fwd = mg_v * (roll_t + grade_t);
+        let p_rev = mg_v * (roll_t - grade_t);
+        let pd_fwd = if p_fwd >= 0.0 {
+            p_fwd * inv_drive
+        } else {
+            p_fwd * regen
+        };
+        let pd_rev = if p_rev >= 0.0 {
+            p_rev * inv_drive
+        } else {
+            p_rev * regen
+        };
+        let dur = (ds as f64) / (v as f64);
+        let dur_h = dur / 3600.0;
+        total_dist += ds as f64;
+        total_dur += dur;
+        total_fwd_wh += ((pd_fwd + aux).max(0.0) as f64) * dur_h;
+        total_rev_wh += ((pd_rev + aux).max(0.0) as f64) * dur_h;
+        if abs_l > max_long {
+            max_long = abs_l;
+        }
+        if abs_c > max_cross {
+            max_cross = abs_c;
+        }
+        prev_z = z;
+        prev_gx = gx_cur;
+        prev_gy = gy_cur;
+        k += 1;
+    }
+
+    Ok((
+        PolylineEval {
+            dist: total_dist,
+            dur: total_dur,
+            wh: total_fwd_wh,
+            max_long: max_long as f64,
+            max_cross: max_cross as f64,
+        },
+        PolylineEval {
+            dist: total_dist,
+            dur: total_dur,
+            wh: total_rev_wh,
+            max_long: max_long as f64,
+            max_cross: max_cross as f64,
+        },
+    ))
+}
+
 /// Evaluates BOTH Forward (`waypoints[0..n]`) and Reverse (`waypoints[n-1..=0]`) traversals of a
-/// directed 3D polyline in a single 4-wide SoA pass, halving distance, `sqrt`, and DEM gradient work.
+/// directed 3D polyline in a single 8/4-wide SoA pass. When a `DemGrid` is attached and any edge
+/// exceeds `dem.cell_size_m`, edges are subdivided at DEM cell scale so intra-edge ridges/troughs
+/// and cross-slopes cannot bypass safety gates.
 #[inline(always)]
 pub(crate) fn evaluate_polyline_both_dirs(
     waypoints: &[[f64; 3]],
@@ -127,16 +426,44 @@ pub(crate) fn evaluate_polyline_both_dirs(
             max_long: 0.0,
             max_cross: 0.0,
         };
-        return Ok((
-            zero,
-            PolylineEval {
+        return Ok((zero, zero));
+    }
+
+    // When a DEM is present and any edge exceeds `cell_size_m`, subdivide long edges at DEM cell
+    // scale so intervening ridges/troughs and cross-slopes are strictly gated.
+    if let Some(grid) = dem {
+        let cell_sq = grid.cell_size_m * grid.cell_size_m;
+        let needs_subdiv = waypoints.windows(2).any(|w| {
+            let dx = w[1][0] - w[0][0];
+            let dy = w[1][1] - w[0][1];
+            dx * dx + dy * dy > cell_sq * 1.0001
+        });
+        if needs_subdiv {
+            let mut fwd = PolylineEval {
                 dist: 0.0,
                 dur: 0.0,
                 wh: 0.0,
                 max_long: 0.0,
                 max_cross: 0.0,
-            },
-        ));
+            };
+            let mut rev = fwd;
+            for (idx, win) in waypoints.windows(2).enumerate() {
+                let (fe, re) =
+                    eval_edge_dem_subdivided_both_dirs(win[0], win[1], speed_m_s, grid, robot)
+                        .map_err(|h| (idx, h))?;
+                fwd.dist += fe.dist;
+                fwd.dur += fe.dur;
+                fwd.wh += fe.wh;
+                fwd.max_long = fwd.max_long.max(fe.max_long);
+                fwd.max_cross = fwd.max_cross.max(fe.max_cross);
+                rev.dist += re.dist;
+                rev.dur += re.dur;
+                rev.wh += re.wh;
+                rev.max_long = rev.max_long.max(re.max_long);
+                rev.max_cross = rev.max_cross.max(re.max_cross);
+            }
+            return Ok((fwd, rev));
+        }
     }
 
     let c_rr = robot.rolling_coeff;

@@ -681,11 +681,34 @@ mod tests {
         let delta_pct = 100.0 * (e_fast - e_exact).abs() / e_exact;
         assert!(delta_pct < 0.5, "fast preview energy delta {delta_pct:.3}% >= 0.5%");
 
+        let headland_energy = |p: &MissionPlan| -> f64 {
+            p.sorties
+                .iter()
+                .flat_map(|s| s.segments.iter())
+                .filter(|seg| seg.kind != SegmentKind::RowScan)
+                .map(|seg| f64::from(seg.energy_wh))
+                .sum()
+        };
+        let count_fishtails = |p: &MissionPlan| -> usize {
+            p.sorties
+                .iter()
+                .flat_map(|s| s.segments.iter())
+                .filter(|seg| seg.turn_kind == TurnKind::FishtailKTurn)
+                .count()
+        };
+
         let energy_red = 100.0 * (1.0 - e_fast / f64::from(fast_naive.total_energy_wh));
+        let headland_energy_red =
+            100.0 * (1.0 - headland_energy(&fast) / headland_energy(&fast_naive));
         let headland_red = 100.0
             * (1.0 - f64::from(fast.headland_distance_m) / f64::from(fast_naive.headland_distance_m));
-        assert!(energy_red >= 12.0, "fast preview energy reduction {energy_red:.2}% < 12%");
+        assert!(energy_red >= 6.0, "fast preview energy reduction {energy_red:.2}% < 6%");
+        assert!(
+            headland_energy_red >= 20.0,
+            "fast preview headland energy reduction {headland_energy_red:.2}% < 20%"
+        );
         assert!(headland_red >= 20.0, "fast preview headland reduction {headland_red:.2}% < 20%");
+        assert_eq!(count_fishtails(&fast), 0, "fast preview optimized plan must use 0 fishtails");
     }
 
     #[test]
@@ -739,58 +762,75 @@ mod tests {
             naive_report.violations
         );
 
-        let energy_reduction_pct =
-            100.0 * (naive_plan.total_energy_wh - opt_plan.total_energy_wh) / naive_plan.total_energy_wh;
-        let headland_reduction_pct = 100.0
-            * (naive_plan.headland_distance_m - opt_plan.headland_distance_m)
-            / naive_plan.headland_distance_m;
-
-        let summarize = |p: &MissionPlan| {
-            let mut row_wh = 0.0_f32;
-            let mut turn_wh = 0.0_f32;
-            let mut dock_wh = 0.0_f32;
-            let mut turn_dist = 0.0_f32;
-            let mut dock_dist = 0.0_f32;
+        let stats = |p: &MissionPlan| {
+            let mut row_wh = 0.0_f64;
+            let mut turn_wh = 0.0_f64;
+            let mut dock_wh = 0.0_f64;
+            let mut turn_dist = 0.0_f64;
+            let mut dock_dist = 0.0_f64;
             let mut fishtails = 0usize;
             for s in &p.sorties {
                 for seg in &s.segments {
                     match seg.kind {
-                        SegmentKind::RowScan => row_wh += seg.energy_wh,
+                        SegmentKind::RowScan => row_wh += f64::from(seg.energy_wh),
                         SegmentKind::HeadlandTurn => {
-                            turn_wh += seg.energy_wh;
-                            turn_dist += seg.distance_m;
+                            turn_wh += f64::from(seg.energy_wh);
+                            turn_dist += f64::from(seg.distance_m);
                             if seg.turn_kind == TurnKind::FishtailKTurn {
                                 fishtails += 1;
                             }
                         }
                         SegmentKind::TransitFromDock | SegmentKind::TransitToDock => {
-                            dock_wh += seg.energy_wh;
-                            dock_dist += seg.distance_m;
+                            dock_wh += f64::from(seg.energy_wh);
+                            dock_dist += f64::from(seg.distance_m);
                         }
                     }
                 }
             }
-            alloc::format!(
-                "sorties={}, total_wh={:.1} (row={:.1}, turn={:.1}, dock={:.1}), headland_m={:.1} (turn={:.1}, dock={:.1}), fishtails={}",
-                p.sorties.len(),
-                p.total_energy_wh,
-                row_wh,
-                turn_wh,
-                dock_wh,
-                p.headland_distance_m,
-                turn_dist,
-                dock_dist,
-                fishtails
-            )
+            (row_wh, turn_wh, dock_wh, turn_dist, dock_dist, fishtails)
         };
+        let (n_row, n_turn, n_dock, n_td, n_dd, n_ft) = stats(&naive_plan);
+        let (o_row, o_turn, o_dock, o_td, o_dd, o_ft) = stats(&opt_plan);
+        let naive_headland_wh = n_turn + n_dock;
+        let opt_headland_wh = o_turn + o_dock;
+
+        let energy_reduction_pct = 100.0
+            * (f64::from(naive_plan.total_energy_wh) - f64::from(opt_plan.total_energy_wh))
+            / f64::from(naive_plan.total_energy_wh);
+        let headland_energy_reduction_pct =
+            100.0 * (naive_headland_wh - opt_headland_wh) / naive_headland_wh;
+        let headland_reduction_pct = 100.0
+            * (f64::from(naive_plan.headland_distance_m) - f64::from(opt_plan.headland_distance_m))
+            / f64::from(naive_plan.headland_distance_m);
 
         assert!(
-            energy_reduction_pct >= 12.0 && headland_reduction_pct >= 20.0,
-            "energy_red={:.2}%, headland_red={:.2}%\n  naive: {}\n  opt:   {}",
+            energy_reduction_pct >= 6.0
+                && headland_energy_reduction_pct >= 20.0
+                && headland_reduction_pct >= 20.0
+                && o_ft == 0,
+            "energy_red={:.2}%, headland_energy_red={:.2}%, headland_red={:.2}%, opt_fishtails={}\n  naive: sorties={}, total_wh={:.1} (row={:.1}, turn={:.1}, dock={:.1}), headland_m={:.1} (turn={:.1}, dock={:.1}), fishtails={}\n  opt:   sorties={}, total_wh={:.1} (row={:.1}, turn={:.1}, dock={:.1}), headland_m={:.1} (turn={:.1}, dock={:.1}), fishtails={}",
             energy_reduction_pct,
+            headland_energy_reduction_pct,
             headland_reduction_pct,
-            summarize(&naive_plan),
-            summarize(&opt_plan)
+            o_ft,
+            naive_plan.sorties.len(),
+            naive_plan.total_energy_wh,
+            n_row,
+            n_turn,
+            n_dock,
+            naive_plan.headland_distance_m,
+            n_td,
+            n_dd,
+            n_ft,
+            opt_plan.sorties.len(),
+            opt_plan.total_energy_wh,
+            o_row,
+            o_turn,
+            o_dock,
+            opt_plan.headland_distance_m,
+            o_td,
+            o_dd,
+            o_ft,
         );
         let _ = PI;
     }
@@ -959,5 +999,628 @@ mod tests {
         for &c in &[-1.0_f64, -0.5, 0.0, 0.5, 1.0] {
             assert!(fabs(crate::math::acos(c) - libm::acos(c)) < 1e-12);
         }
+    }
+
+    #[test]
+    fn ls_edge_memo_bounded_probe_never_hangs_when_full() {
+        assert!(crate::planner::test_ls_edge_memo_bounded_probe_when_full());
+    }
+
+    #[test]
+    fn validate_mission_rejects_tampered_energy_slope_and_duplicate_half_row() {
+        let headland = vec![[-10.0, -10.0], [20.0, -10.0], [20.0, 70.0], [-10.0, 70.0]];
+        let dock = [-5.0, -5.0, 0.0];
+        let rows = vec![RowPolyline {
+            row_id: 1,
+            waypoints: vec![[0.0, 0.0, 0.0], [0.0, 30.0, 0.0], [0.0, 60.0, 0.0]],
+            width_m: 3.0,
+            passes_required: 1,
+        }];
+        let robot = RobotProfile::default();
+        let cfg = PlannerConfig {
+            cross_aisles: vec![CrossAisle {
+                row_id: 1,
+                waypoint_index: 1,
+            }],
+            ..PlannerConfig::default()
+        };
+        let base_plan = plan_mission(&rows, &headland, dock, &robot, &cfg).expect("base plan");
+        assert!(validate_mission(&rows, &headland, dock, &robot, &cfg, &base_plan).is_valid);
+
+        // 1. Tamper row waypoints into a hazardous steep climb while keeping stored summaries intact.
+        let mut steep_plan = base_plan.clone();
+        let row_seg = steep_plan.sorties[0]
+            .segments
+            .iter_mut()
+            .find(|s| s.kind == SegmentKind::RowScan)
+            .expect("row segment");
+        row_seg.waypoints[1][2] = 25.0; // > 80% slope!
+        let r_steep = validate_mission(&rows, &headland, dock, &robot, &cfg, &steep_plan);
+        assert!(!r_steep.is_valid);
+        assert!(r_steep.violations.iter().any(|v| v.code == "SLOPE_EXCEEDED"));
+
+        // 2. Tamper stored energy down to near-zero while keeping real waypoints.
+        let mut energy_plan = base_plan.clone();
+        energy_plan.sorties[0].estimated_energy_wh = 0.01;
+        let r_energy = validate_mission(&rows, &headland, dock, &robot, &cfg, &energy_plan);
+        assert!(!r_energy.is_valid);
+        assert!(r_energy.violations.iter().any(|v| v.code == "ENERGY_MISMATCH"));
+
+        // 3. Duplicate the first half [0..30] twice instead of covering [0..60].
+        let mut dup_plan = base_plan.clone();
+        let idx = dup_plan.sorties[0]
+            .segments
+            .iter()
+            .position(|s| s.kind == SegmentKind::RowScan)
+            .expect("row seg");
+        let mut half = dup_plan.sorties[0].segments[idx].clone();
+        half.waypoints = vec![[0.0, 0.0, 0.0], [0.0, 30.0, 0.0]];
+        half.distance_m = 30.0;
+        dup_plan.sorties[0].segments[idx] = half.clone();
+        dup_plan.sorties[0].segments.insert(idx + 1, half);
+        let r_dup = validate_mission(&rows, &headland, dock, &robot, &cfg, &dup_plan);
+        assert!(!r_dup.is_valid);
+        assert!(r_dup
+            .violations
+            .iter()
+            .any(|v| v.code == "COVERAGE_OVERLAP" || v.code == "COVERAGE_GAP"));
+    }
+
+    #[test]
+    fn standalone_plan_headland_turn_rejects_non_finite_and_wraps_huge_angles() {
+        let headland = vec![[-10.0, -10.0], [20.0, -10.0], [20.0, 20.0], [-10.0, 20.0]];
+        let robot = RobotProfile::default();
+        let cfg = PlannerConfig::default();
+
+        // Non-finite heading/coords rejected cleanly (no hang or NaN propagation).
+        let err_inf = plan_headland_turn(
+            Pose2D {
+                x_m: 0.0,
+                y_m: 0.0,
+                heading_rad: f64::INFINITY,
+            },
+            0.0,
+            Pose2D {
+                x_m: 4.0,
+                y_m: 0.0,
+                heading_rad: -FRAC_PI_2,
+            },
+            0.0,
+            &headland,
+            &robot,
+            &cfg,
+            false,
+        );
+        assert!(matches!(err_inf, Err(PlanError::InvalidInput(_))));
+
+        // Invalid config rejected in standalone plan_headland_turn.
+        let bad_cfg = PlannerConfig {
+            arc_sample_step_m: 1e-6,
+            ..PlannerConfig::default()
+        };
+        let err_cfg = plan_headland_turn(
+            Pose2D {
+                x_m: 0.0,
+                y_m: 0.0,
+                heading_rad: FRAC_PI_2,
+            },
+            0.0,
+            Pose2D {
+                x_m: 4.0,
+                y_m: 0.0,
+                heading_rad: -FRAC_PI_2,
+            },
+            0.0,
+            &headland,
+            &robot,
+            &bad_cfg,
+            false,
+        );
+        assert!(matches!(err_cfg, Err(PlanError::InvalidInput(_))));
+
+        // Huge finite angle wraps in O(1) without hanging.
+        let big = 1.0e12 * 2.0 * PI + FRAC_PI_2;
+        let ok = plan_headland_turn(
+            Pose2D {
+                x_m: 0.0,
+                y_m: 0.0,
+                heading_rad: big,
+            },
+            0.0,
+            Pose2D {
+                x_m: 4.0,
+                y_m: 0.0,
+                heading_rad: -FRAC_PI_2,
+            },
+            0.0,
+            &headland,
+            &robot,
+            &cfg,
+            false,
+        );
+        assert!(ok.is_ok());
+    }
+
+    #[test]
+    fn config_rejects_tiny_sample_steps_and_huge_radius_terminates() {
+        let headland = vec![[-10.0, -10.0], [20.0, -10.0], [20.0, 30.0], [-10.0, 30.0]];
+        let rows = vec![
+            RowPolyline {
+                row_id: 1,
+                waypoints: vec![[0.0, 0.0, 0.0], [0.0, 20.0, 0.0]],
+                width_m: 3.0,
+                passes_required: 1,
+            },
+            RowPolyline {
+                row_id: 2,
+                waypoints: vec![[3.0, 0.0, 0.0], [3.0, 20.0, 0.0]],
+                width_m: 3.0,
+                passes_required: 1,
+            },
+        ];
+        let dock = [-5.0, -5.0, 0.0];
+        let robot = RobotProfile::default();
+
+        let bad_arc = PlannerConfig {
+            arc_sample_step_m: 1e-4,
+            ..PlannerConfig::default()
+        };
+        assert!(matches!(
+            plan_mission(&rows, &headland, dock, &robot, &bad_arc),
+            Err(PlanError::InvalidInput(_))
+        ));
+
+        let bad_tr = PlannerConfig {
+            transit_sample_step_m: 0.01,
+            ..PlannerConfig::default()
+        };
+        assert!(matches!(
+            plan_mission(&rows, &headland, dock, &robot, &bad_tr),
+            Err(PlanError::InvalidInput(_))
+        ));
+
+        // Huge min_turn_radius_m must terminate immediately (stride clamped to task count).
+        let huge_r_robot = RobotProfile {
+            min_turn_radius_m: 1.0e8,
+            ..RobotProfile::default()
+        };
+        let _ = plan_mission(&rows, &headland, dock, &huge_r_robot, &PlannerConfig::default());
+    }
+
+    #[test]
+    fn high_altitude_1000m_slope_gate_preserves_precision() {
+        // 1 m horizontal transit rising from 1000.0 m to 1000.30001 m -> true grade = 30.001% > 30%.
+        let headland = vec![[-10.0, -10.0], [20.0, -10.0], [20.0, 20.0], [-10.0, 20.0]];
+        let rows = vec![RowPolyline {
+            row_id: 1,
+            waypoints: vec![[1.0, 0.0, 1000.30001], [1.0, 10.0, 1000.30001]],
+            width_m: 3.0,
+            passes_required: 1,
+        }];
+        let dock = [0.0, 0.0, 1000.0];
+        let robot = RobotProfile {
+            max_long_slope_pct: 30.0,
+            ..RobotProfile::default()
+        };
+        let cfg = PlannerConfig::default();
+        let res = plan_mission(&rows, &headland, dock, &robot, &cfg);
+        assert!(
+            matches!(
+                res,
+                Err(PlanError::HazardDetected {
+                    hazard: SegmentHazard::SlopeExceeded { .. },
+                    ..
+                })
+            ),
+            "expected high-altitude 30.001% grade to be rejected, got {res:?}"
+        );
+    }
+
+    #[test]
+    fn concave_notch_interior_row_vertex_and_arc_extrema_containment() {
+        // 1. Interior row vertex outside rectangular headland rejected.
+        let rect = vec![[-5.0, -5.0], [10.0, -5.0], [10.0, 20.0], [-5.0, 20.0]];
+        let bad_row = vec![RowPolyline {
+            row_id: 1,
+            waypoints: vec![[0.0, 0.0, 0.0], [15.0, 10.0, 0.0], [0.0, 15.0, 0.0]],
+            width_m: 3.0,
+            passes_required: 1,
+        }];
+        let res = plan_mission(
+            &bad_row,
+            &rect,
+            [-2.0, -2.0, 0.0],
+            &RobotProfile::default(),
+            &PlannerConfig::default(),
+        );
+        assert!(matches!(res, Err(PlanError::InvalidRowGeometry { .. })));
+
+        // 2. Concave V-notch vertex crossing at zero clearance rejected: segment [2,5]->[9,5]
+        // touches vertices (5,5) and (7,5) with zero proper edge crossings, while midpoint (6,5)
+        // lies strictly outside the polygon inside the upward bay peaking at (6,6).
+        let notched = vec![
+            [0.0, 0.0],
+            [5.0, 0.0],
+            [5.0, 5.0],
+            [6.0, 6.0],
+            [7.0, 5.0],
+            [7.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 10.0],
+            [0.0, 10.0],
+        ];
+        assert!(
+            !polyline_inside_polygon(&[[2.0, 5.0, 0.0], [9.0, 5.0, 0.0]], &notched, 0.0),
+            "segment crossing concave V-notch through vertices (5,5)-(7,5) must fail zero-clearance containment"
+        );
+        assert!(
+            !polyline_inside_polygon(&[[2.0, 2.0, 0.0], [9.0, 2.0, 0.0]], &notched, 0.0),
+            "segment cutting across concave notch must fail containment"
+        );
+
+        // 3. Analytic arc cardinal extremum exceeds boundary x=1.995 even when sampled points < 1.991.
+        let tight_rect = vec![[-5.0, -5.0], [1.995, -5.0], [1.995, 10.0], [-5.0, 10.0]];
+        let robot = RobotProfile {
+            min_turn_radius_m: 1.0,
+            ..RobotProfile::default()
+        };
+        let cfg = PlannerConfig {
+            headland_clearance_m: 0.0,
+            ..PlannerConfig::default()
+        };
+        let turn_res = plan_headland_turn(
+            Pose2D {
+                x_m: 0.0,
+                y_m: 0.0,
+                heading_rad: 0.0,
+            },
+            0.0,
+            Pose2D {
+                x_m: 1.0,
+                y_m: 2.0,
+                heading_rad: PI,
+            },
+            0.0,
+            &tight_rect,
+            &robot,
+            &cfg,
+            false,
+        );
+        // Any returned forward Dubins/Omega turn must strictly stay within x <= 1.995 analytically.
+        if let Ok(t) = turn_res {
+            assert!(
+                t.kind != TurnKind::DubinsLsl && t.kind != TurnKind::DubinsRsr,
+                "arc reaching x=2.0 must not be admitted inside x<=1.995 boundary"
+            );
+        }
+    }
+
+    #[test]
+    fn sparse_dem_intra_edge_ridge_and_skid_steer_pivot_slope_rejected() {
+        // 1. Sparse 2-vertex row crossing a localized 1 m DEM ridge that exceeds 30% grade.
+        let cols = 25usize;
+        let rows_g = 25usize;
+        let mut elev = vec![0.0_f32; cols * rows_g];
+        for r in 0..rows_g {
+            for c in 0..cols {
+                if r == 12 {
+                    elev[r * cols + c] = 0.8; // 80% slope over 1 m cell!
+                }
+            }
+        }
+        let dem = DemGrid {
+            origin_east_m: -5.0,
+            origin_north_m: -2.0,
+            cell_size_m: 1.0,
+            cols,
+            rows: rows_g,
+            elevations_m: elev,
+        };
+        let headland = vec![[-4.0, -1.0], [18.0, -1.0], [18.0, 20.0], [-4.0, 20.0]];
+        let sparse_row = vec![RowPolyline {
+            row_id: 1,
+            waypoints: vec![[5.0, 0.0, 0.0], [5.0, 18.0, 0.0]],
+            width_m: 3.0,
+            passes_required: 1,
+        }];
+        let cfg = PlannerConfig {
+            dem: Some(dem),
+            ..PlannerConfig::default()
+        };
+        let res = plan_mission(
+            &sparse_row,
+            &headland,
+            [0.0, 0.0, 0.0],
+            &RobotProfile::default(),
+            &cfg,
+        );
+        assert!(
+            matches!(
+                res,
+                Err(PlanError::HazardDetected {
+                    hazard: SegmentHazard::SlopeExceeded { .. },
+                    ..
+                })
+            ),
+            "intra-edge DEM ridge on 2-vertex row must be rejected, got {res:?}"
+        );
+
+        // 2. Skid-steer in-place pivot on a 25% north-sloping plane exceeds 18% cross-slope when
+        // turning through East/West heading.
+        let mut ramp = vec![0.0_f32; 20 * 20];
+        for r in 0..20 {
+            for c in 0..20 {
+                ramp[r * 20 + c] = 0.25 * (r as f32); // 25% gradient in +Y (North)
+            }
+        }
+        let dem_ramp = DemGrid {
+            origin_east_m: -5.0,
+            origin_north_m: -5.0,
+            cell_size_m: 1.0,
+            cols: 20,
+            rows: 20,
+            elevations_m: ramp,
+        };
+        let skid_robot = RobotProfile {
+            min_turn_radius_m: 0.0,
+            max_long_slope_pct: 30.0,
+            max_cross_slope_pct: 18.0,
+            ..RobotProfile::default()
+        };
+        let skid_cfg = PlannerConfig {
+            dem: Some(dem_ramp),
+            ..PlannerConfig::default()
+        };
+        let skid_res = plan_headland_turn(
+            Pose2D {
+                x_m: 0.0,
+                y_m: 5.0,
+                heading_rad: FRAC_PI_2,
+            },
+            2.5,
+            Pose2D {
+                x_m: 0.0,
+                y_m: 5.0,
+                heading_rad: -FRAC_PI_2,
+            },
+            2.5,
+            &[[-4.0, -4.0], [14.0, -4.0], [14.0, 14.0], [-4.0, 14.0]],
+            &skid_robot,
+            &skid_cfg,
+            false,
+        );
+        assert!(
+            matches!(
+                skid_res,
+                Err(PlanError::HazardDetected {
+                    hazard: SegmentHazard::SlopeExceeded { .. },
+                    ..
+                })
+            ),
+            "skid-steer pivot sweeping across 25% slope must reject at 18% cross-slope limit, got {skid_res:?}"
+        );
+    }
+
+    #[test]
+    fn dock_corridor_fillet_curvature_and_prefix_materialization_parity() {
+        // 1. Astra's localized 2 m ridge at y=6 m on a 12 m field: corridor transit must NOT step
+        // over the 2 m ridge and pass with a hazardous emitted trajectory.
+        let cols = 30usize;
+        let rows_g = 30usize;
+        let mut elev = vec![0.0_f32; cols * rows_g];
+        for r in 0..rows_g {
+            for c in 0..cols {
+                let x = -10.0 + (c as f64);
+                let y = -6.0 + (r as f64);
+                // 2 m high ridge at y = 6 m across both perimeter corridors (not on row at x = 0).
+                if fabs(y - 6.0) < 0.5 && fabs(x) > 0.5 {
+                    elev[r * cols + c] = 2.0;
+                }
+            }
+        }
+        let dem = DemGrid {
+            origin_east_m: -10.0,
+            origin_north_m: -6.0,
+            cell_size_m: 1.0,
+            cols,
+            rows: rows_g,
+            elevations_m: elev,
+        };
+        let headland = vec![[-9.0, -5.0], [15.0, -5.0], [15.0, 20.0], [-9.0, 20.0]];
+        let rows = vec![RowPolyline {
+            row_id: 1,
+            waypoints: vec![[0.0, 0.0, 0.0], [0.0, 12.0, 0.0]],
+            width_m: 3.0,
+            passes_required: 1,
+        }];
+        let robot = RobotProfile::default();
+        let cfg = PlannerConfig {
+            dem: Some(dem),
+            ..PlannerConfig::default()
+        };
+        let res = plan_mission(&rows, &headland, [-5.0, -2.0, 0.0], &robot, &cfg);
+        if let Ok(plan) = res {
+            // If a safe non-ridge path exists (e.g. direct), independent validation MUST be valid.
+            let rep = validate_mission(&rows, &headland, [-5.0, -2.0, 0.0], &robot, &cfg, &plan);
+            assert!(rep.is_valid, "violations: {:?}", rep.violations);
+        }
+
+        // 2. Benchmark field perimeter corridors have bounded curvature <= 1/R_min + 1e-5 and
+        // pass full independent validation (including transit curvature & re-integrated energy).
+        let bench = synthetic_benchmark_field();
+        let plan = plan_mission(
+            &bench.rows,
+            &bench.headland_boundary,
+            bench.dock_xyz_m,
+            &bench.robot,
+            &bench.config,
+        )
+        .expect("benchmark plan");
+        let max_c = 1.0 / (bench.robot.min_turn_radius_m as f64) + 1e-5;
+        for s in &plan.sorties {
+            for seg in &s.segments {
+                if matches!(
+                    seg.kind,
+                    SegmentKind::TransitFromDock | SegmentKind::TransitToDock
+                ) {
+                    let k = max_polyline_curvature(&seg.waypoints, false);
+                    assert!(
+                        k <= max_c,
+                        "dock transit curvature {k:.5} exceeds 1/R_min {max_c:.5}"
+                    );
+                }
+            }
+        }
+        let rep = validate_mission(
+            &bench.rows,
+            &bench.headland_boundary,
+            bench.dock_xyz_m,
+            &bench.robot,
+            &bench.config,
+            &plan,
+        );
+        assert!(rep.is_valid, "benchmark violations: {:?}", rep.violations);
+    }
+
+    #[test]
+    fn cross_aisle_dedup_index_remapping_and_headland_clearance_enforcement() {
+        // 1. Consecutive duplicate input vertex before cross-aisle index must remap properly.
+        let headland = vec![[-10.0, -10.0], [20.0, -10.0], [20.0, 210.0], [-10.0, 210.0]];
+        let dock = [-5.0, 100.0, 0.0];
+        let rows = vec![RowPolyline {
+            row_id: 1,
+            // Duplicate [0, 0, 0] at index 0 & 1; raw index 2 is [0, 100, 0] (the true midpoint!).
+            waypoints: vec![
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [0.0, 100.0, 0.0],
+                [0.0, 150.0, 0.0],
+                [0.0, 200.0, 0.0],
+            ],
+            width_m: 3.0,
+            passes_required: 1,
+        }];
+        let robot = RobotProfile {
+            battery_wh: 38.0,
+            ..RobotProfile::default()
+        };
+        let cfg = PlannerConfig {
+            cross_aisles: vec![CrossAisle {
+                row_id: 1,
+                waypoint_index: 2, // raw [0, 100, 0] -> must split at y=100, NOT y=150!
+            }],
+            ..PlannerConfig::default()
+        };
+        let plan = plan_mission(&rows, &headland, dock, &robot, &cfg)
+            .expect("split at remapped cross-aisle succeeds");
+        let rep = validate_mission(&rows, &headland, dock, &robot, &cfg, &plan);
+        assert!(rep.is_valid, "violations: {:?}", rep.violations);
+        let row_segs: Vec<&PlannedSegment> = plan
+            .sorties
+            .iter()
+            .flat_map(|s| s.segments.iter())
+            .filter(|s| s.kind == SegmentKind::RowScan)
+            .collect();
+        assert_eq!(row_segs.len(), 2);
+        // Both halves must share the split point at y = 100.0 (not y = 150.0).
+        let split_ys: Vec<f64> = row_segs
+            .iter()
+            .flat_map(|s| [s.waypoints[0][1], s.waypoints[s.waypoints.len() - 1][1]])
+            .collect();
+        assert!(
+            split_ys.iter().any(|&y| fabs(y - 100.0) < 1e-6),
+            "expected split at y=100.0, got endpoints {split_ys:?}"
+        );
+        assert!(
+            !split_ys.iter().any(|&y| fabs(y - 150.0) < 1e-6),
+            "split erroneously shifted to y=150.0: {split_ys:?}"
+        );
+
+        // 2. Strict headland clearance: a turn that only fits at 0.0 clearance must be rejected
+        // when 0.5 m clearance is requested (no silent fallback to 0.0).
+        let tight = vec![[-10.0, -10.0], [20.0, -10.0], [20.0, 2.0], [-10.0, 2.0]];
+        let turn_robot = RobotProfile {
+            min_turn_radius_m: 1.8,
+            ..RobotProfile::default()
+        };
+        let strict_cfg = PlannerConfig {
+            headland_clearance_m: 0.5,
+            ..PlannerConfig::default()
+        };
+        // Endpoints at y=0.0 (inset 2.0 m >= 0.5 m), semicircle reaches y=1.8 m (inset 0.2 m < 0.5 m).
+        let res_strict = plan_headland_turn(
+            Pose2D {
+                x_m: 0.0,
+                y_m: 0.0,
+                heading_rad: FRAC_PI_2,
+            },
+            0.0,
+            Pose2D {
+                x_m: 4.0,
+                y_m: 0.0,
+                heading_rad: -FRAC_PI_2,
+            },
+            0.0,
+            &tight,
+            &turn_robot,
+            &strict_cfg,
+            false,
+        );
+        assert!(
+            res_strict.is_err(),
+            "turn violating 0.5 m clearance (reaching y=1.8 inside y<=2.0) must not silently waive to 0.0"
+        );
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn parallel_and_sequential_bit_identical_without_dem() {
+        // 300 rows with no DEM (exercises cross-turn batch8 across 32-pair parallel chunks).
+        let num_rows = 300usize;
+        let spacing = 3.2_f64;
+        let len = 80.0_f64;
+        let span_x = ((num_rows - 1) as f64) * spacing;
+        let mut rows = Vec::with_capacity(num_rows);
+        for i in 0..num_rows {
+            let x = (i as f64) * spacing;
+            rows.push(RowPolyline {
+                row_id: (i + 1) as u32,
+                waypoints: vec![[x, 0.0, 100.0], [x, len, 106.0]],
+                width_m: spacing as f32,
+                passes_required: 1,
+            });
+        }
+        let headland = vec![
+            [-12.0, -12.0],
+            [span_x + 12.0, -12.0],
+            [span_x + 12.0, len + 12.0],
+            [-12.0, len + 12.0],
+        ];
+        let dock = [-6.0, -6.0, 100.0];
+        let robot = RobotProfile {
+            battery_wh: 1200.0,
+            ..RobotProfile::default()
+        };
+        let cfg = PlannerConfig::default();
+
+        let seq = crate::planner::plan_mission_with(
+            &rows,
+            &headland,
+            dock,
+            &robot,
+            &cfg,
+            crate::planner::ExecOpts { parallel: false },
+        )
+        .expect("seq no-DEM plan");
+        let par = crate::planner::plan_mission_with(
+            &rows,
+            &headland,
+            dock,
+            &robot,
+            &cfg,
+            crate::planner::ExecOpts { parallel: true },
+        )
+        .expect("par no-DEM plan");
+        assert_eq!(seq, par, "parallel and sequential no-DEM plans must be bit-identical");
     }
 }

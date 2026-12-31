@@ -14,6 +14,9 @@ use sub_pathplan_core::{
 };
 use wasm_bindgen::prelude::*;
 
+/// Maximum accepted JSON payload size in bytes (16 MiB) to bound browser memory.
+pub const MAX_INPUT_JSON_BYTES: usize = 16 * 1024 * 1024;
+
 /// Return the `sub-pathplan-wasm` crate version string.
 #[wasm_bindgen]
 pub fn version() -> String {
@@ -85,39 +88,13 @@ pub struct WasmMissionPreview {
     pub plan: MissionPlan,
 }
 
-fn sample_dem_elevation(dem: &DemGrid, x_m: f64, y_m: f64) -> Option<f64> {
-    if dem.cols < 2 || dem.rows < 2 || !dem.cell_size_m.is_finite() || dem.cell_size_m <= 0.0 {
-        return None;
-    }
-    if dem.elevations_m.len() < dem.cols.saturating_mul(dem.rows) {
-        return None;
-    }
-    let gx = (x_m - dem.origin_east_m) / dem.cell_size_m;
-    let gy = (y_m - dem.origin_north_m) / dem.cell_size_m;
-    let max_x = (dem.cols - 1) as f64;
-    let max_y = (dem.rows - 1) as f64;
-    let cx = gx.clamp(0.0, max_x);
-    let cy = gy.clamp(0.0, max_y);
-
-    let x0 = (cx.floor() as usize).min(dem.cols - 2);
-    let y0 = (cy.floor() as usize).min(dem.rows - 2);
-    let tx = cx - x0 as f64;
-    let ty = cy - y0 as f64;
-
-    let z00 = f64::from(dem.elevations_m[y0 * dem.cols + x0]);
-    let z10 = f64::from(dem.elevations_m[y0 * dem.cols + x0 + 1]);
-    let z01 = f64::from(dem.elevations_m[(y0 + 1) * dem.cols + x0]);
-    let z11 = f64::from(dem.elevations_m[(y0 + 1) * dem.cols + x0 + 1]);
-
-    let z0 = z00 + tx * (z10 - z00);
-    let z1 = z01 + tx * (z11 - z01);
-    Some(z0 + ty * (z1 - z0))
-}
-
 fn edge_cross_slope_pct(dem: Option<&DemGrid>, p0: [f64; 3], p1: [f64; 3], fallback: f32) -> f32 {
     let Some(grid) = dem else {
         return fallback;
     };
+    if grid.validate().is_err() {
+        return fallback;
+    }
     let dx = p1[0] - p0[0];
     let dy = p1[1] - p0[1];
     let ds = (dx * dx + dy * dy).sqrt();
@@ -126,17 +103,11 @@ fn edge_cross_slope_pct(dem: Option<&DemGrid>, p0: [f64; 3], p1: [f64; 3], fallb
     }
     let mx = 0.5 * (p0[0] + p1[0]);
     let my = 0.5 * (p0[1] + p1[1]);
-    let h = (0.5 * grid.cell_size_m).max(0.25);
-    // Unit left-normal perpendicular to heading (dx, dy) in ENU.
+    // Match `sub_pathplan_core::DemGrid::sample_gradient` projected onto the ENU left normal.
+    let (dz_dx, dz_dy) = grid.sample_gradient(mx, my);
     let nx = -dy / ds;
     let ny = dx / ds;
-    match (
-        sample_dem_elevation(grid, mx + nx * h, my + ny * h),
-        sample_dem_elevation(grid, mx - nx * h, my - ny * h),
-    ) {
-        (Some(zl), Some(zr)) => ((zl - zr) / (2.0 * h) * 100.0) as f32,
-        _ => fallback,
-    }
+    (100.0 * (dz_dx * nx + dz_dy * ny)) as f32
 }
 
 fn classify_slope_severity(
@@ -293,7 +264,13 @@ fn build_preview(input: &MissionInput, plan: MissionPlan) -> WasmMissionPreview 
         })
         .collect();
     for sample in energy_samples {
+        let idx = sample.sortie_index as usize;
         if let Some(curve) = soc_curves
+            .get_mut(idx)
+            .filter(|c| c.sortie_index == sample.sortie_index)
+        {
+            curve.points.push(sample);
+        } else if let Some(curve) = soc_curves
             .iter_mut()
             .find(|c| c.sortie_index == sample.sortie_index)
         {
@@ -365,8 +342,19 @@ fn build_preview(input: &MissionInput, plan: MissionPlan) -> WasmMissionPreview 
     }
 }
 
+fn check_json_size(label: &str, json: &str) -> Result<(), String> {
+    if json.len() > MAX_INPUT_JSON_BYTES {
+        return Err(format!(
+            "{label} exceeds maximum allowed size of {MAX_INPUT_JSON_BYTES} bytes (got {} bytes)",
+            json.len()
+        ));
+    }
+    Ok(())
+}
+
 /// Pure-Rust implementation of [`plan_mission_json`] (callable from native unit tests).
 pub fn plan_mission_json_inner(input_json: &str) -> Result<String, String> {
+    check_json_size("mission input JSON", input_json)?;
     let input: MissionInput =
         serde_json::from_str(input_json).map_err(|e| format!("invalid mission input JSON: {e}"))?;
     let plan = plan_mission(
@@ -383,6 +371,8 @@ pub fn plan_mission_json_inner(input_json: &str) -> Result<String, String> {
 
 /// Pure-Rust implementation of [`validate_mission_json`] (callable from native unit tests).
 pub fn validate_mission_json_inner(input_json: &str, plan_json: &str) -> Result<String, String> {
+    check_json_size("mission input JSON", input_json)?;
+    check_json_size("mission plan JSON", plan_json)?;
     let input: MissionInput =
         serde_json::from_str(input_json).map_err(|e| format!("invalid mission input JSON: {e}"))?;
     let plan: MissionPlan =
@@ -520,5 +510,52 @@ mod tests {
         let tiny_json = serde_json::to_string(&tiny_battery).unwrap();
         let err_bat = plan_mission_json_inner(&tiny_json).unwrap_err();
         assert!(err_bat.contains("exceeding usable battery"), "unexpected error: {err_bat}");
+
+        // Oversized JSON payload must be rejected before deserialization.
+        let oversized = " ".repeat(MAX_INPUT_JSON_BYTES + 1);
+        let err_size = plan_mission_json_inner(&oversized).unwrap_err();
+        assert!(
+            err_size.contains("exceeds maximum allowed size"),
+            "unexpected size error: {err_size}"
+        );
+        let err_val_size = validate_mission_json_inner("{}", &oversized).unwrap_err();
+        assert!(
+            err_val_size.contains("exceeds maximum allowed size"),
+            "unexpected validate size error: {err_val_size}"
+        );
+    }
+
+    #[test]
+    fn wasm_heatmap_matches_core_dem_gradient_at_boundary() {
+        // Uniform 10% east-west tilt (dz/dx = 0.10, dz/dy = 0.0).
+        // Along a north-heading edge right on the west DEM boundary (x = 0.0),
+        // left normal is (-1, 0), so exact cross-slope is -10.0% (not halved by clamping).
+        let cols = 5;
+        let rows = 5;
+        let cell_size_m = 10.0;
+        let mut elevations_m = Vec::with_capacity(cols * rows);
+        for _r in 0..rows {
+            for c in 0..cols {
+                elevations_m.push((c as f32) * 1.0); // 1.0 m per 10.0 m = 10% east rise
+            }
+        }
+        let dem = DemGrid {
+            origin_east_m: 0.0,
+            origin_north_m: 0.0,
+            cell_size_m,
+            cols,
+            rows,
+            elevations_m,
+        };
+        let cross_pct = edge_cross_slope_pct(
+            Some(&dem),
+            [0.0, 10.0, 0.0],
+            [0.0, 20.0, 0.0],
+            0.0,
+        );
+        assert!(
+            (cross_pct - (-10.0)).abs() < 1e-4,
+            "expected -10.0% cross-slope on DEM west boundary, got {cross_pct}"
+        );
     }
 }

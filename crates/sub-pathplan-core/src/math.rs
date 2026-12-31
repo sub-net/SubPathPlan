@@ -57,7 +57,7 @@ pub(crate) fn cos(x: f64) -> f64 {
     libm::cos(x)
 }
 
-/// Fast `(sin(x), cos(x))` for small angles (`|x| <= 0.65 rad`, max error `< 1e-10`), falling
+/// Fast `(sin(x), cos(x))` for small angles (`|x| <= 0.65 rad`, max error `<= 2.2e-10`), falling
 /// back to `sin`/`cos` for larger angles. Avoids `libm::__sincos_fma` calls on arc steps.
 #[inline(always)]
 pub(crate) fn sincos_small(x: f64) -> (f64, f64) {

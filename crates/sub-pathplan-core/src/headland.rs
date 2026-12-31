@@ -8,12 +8,20 @@ use crate::geometry::{
     HeadlandChecker,
 };
 use crate::math::{
-    acos, atan2, ceil, cos, fabs, fabs_f32, sin, sincos_small, sqrt, sqrt_f32, sqrt_x4_f32,
+    acos, atan2, ceil, cos, fabs, fabs_f32, hypot, sin, sincos_small, sqrt, sqrt_f32, sqrt_x4_f32,
     sqrt_x8_f32,
 };
 use crate::types::{
     DemGrid, HeadlandTurn, PlanError, PlannerConfig, Pose2D, RobotProfile, SegmentHazard, TurnKind,
 };
+
+/// Upper bound on sample subdivisions for any single straight or arc segment (guards against
+/// unbounded allocation/execution from extreme coordinate spans).
+const MAX_SAMPLES_PER_SEG: usize = 100_000;
+
+/// Maximum cached prefix steps along a vertical headland corridor before falling back to
+/// uniform subdivision (identical rule used in both evaluation and materialization).
+const MAX_CORRIDOR_PREFIX_STEPS: usize = 4096;
 
 #[derive(Clone, Copy, Debug)]
 enum MotionKind {
@@ -157,14 +165,59 @@ fn turn_arc_cap_rad(cfg: &PlannerConfig) -> f64 {
 
 /// Sample spacing (`m`) along straight headland transit legs.
 /// `PlannerConfig::transit_sample_step_m <= 0` selects the exact default
-/// (`16 * arc_sample_step_m`, clamped to `4..=12 m`).
+/// (`16 * arc_sample_step_m`, clamped to `4..=12 m`). When a DEM is present, the step is clamped
+/// to `dem.cell_size_m` so transit evaluation and materialization never skip localized ridges.
 #[inline]
 fn transit_step_m(cfg: &PlannerConfig) -> f64 {
-    if cfg.transit_sample_step_m > 0.0 {
+    let base = if cfg.transit_sample_step_m > 0.0 {
         cfg.transit_sample_step_m as f64
     } else {
         (cfg.arc_sample_step_m as f64 * 16.0).clamp(4.0, 12.0)
+    };
+    if let Some(dem) = cfg.dem.as_ref() {
+        base.min(dem.cell_size_m.max(0.25))
+    } else {
+        base
     }
+}
+
+/// Checks exact analytic containment of every circular arc segment in `segs` against `checker`.
+#[inline]
+fn motion_arcs_inside_checker(
+    start: Pose2D,
+    segs: &[MotionSegment; 3],
+    r: f64,
+    checker: HeadlandChecker<'_>,
+    effective_clearance: f64,
+) -> bool {
+    let mut cur = start;
+    for &seg in segs {
+        if seg.length_m <= 1e-7 {
+            continue;
+        }
+        let dir = if seg.reverse { -1.0 } else { 1.0 };
+        match seg.kind {
+            MotionKind::Straight => {
+                cur = advance_pose(cur, seg, seg.length_m, r);
+            }
+            MotionKind::LeftArc | MotionKind::RightArc => {
+                let sign = if matches!(seg.kind, MotionKind::LeftArc) {
+                    1.0
+                } else {
+                    -1.0
+                };
+                let cx = cur.x_m - sign * r * sin(cur.heading_rad);
+                let cy = cur.y_m + sign * r * cos(cur.heading_rad);
+                let phi0 = cur.heading_rad - sign * FRAC_PI_2;
+                let sweep = sign * dir * (seg.length_m / r);
+                if !checker.arc_inside(cx, cy, r, phi0, sweep, effective_clearance) {
+                    return false;
+                }
+                cur = advance_pose(cur, seg, seg.length_m, r);
+            }
+        }
+    }
+    true
 }
 
 /// Compact `Copy` kinematic maneuver specification retained during Prins DP so waypoints are
@@ -208,7 +261,7 @@ fn sample_motion_segments_xy_into(
     let total_len: f64 = segs.iter().map(|s| s.length_m).sum();
     waypoints.clear();
     edge_rev.clear();
-    let est_pts = ((total_len / step_m.max(0.25)) as usize) + 8;
+    let est_pts = (((total_len / step_m.max(0.25)) as usize) + 8).min(MAX_SAMPLES_PER_SEG * 3 + 16);
     if waypoints.capacity() < est_pts {
         waypoints.reserve(est_pts - waypoints.len());
     }
@@ -265,7 +318,7 @@ fn sample_motion_segments_xy_into(
                 } else {
                     step_m.clamp(0.25, 2.5)
                 };
-                let n = (ceil(seg.length_m / max_step) as usize).max(1);
+                let n = (ceil(seg.length_m / max_step) as usize).clamp(1, MAX_SAMPLES_PER_SEG);
                 let dx_step = dir * c0 * (seg.length_m / n as f64);
                 let dy_step = dir * s0 * (seg.length_m / n as f64);
                 let ds_step = seg.length_m / n as f64;
@@ -324,7 +377,7 @@ fn sample_motion_segments_xy_into(
                 let span = interior_end - interior_start;
                 let mut last_s = interior_start;
                 if span > 1e-7 {
-                    let n = (ceil(span / max_step) as usize).max(1);
+                    let n = (ceil(span / max_step) as usize).clamp(1, MAX_SAMPLES_PER_SEG);
                     let ds = span / (n as f64);
                     let dth = omega * ds;
                     let (sd, cd) = sincos_small(dth);
@@ -1346,8 +1399,12 @@ fn eval_forward_turn_streaming_f32(
         } else {
             0.0
         },
-        ez0: exit_z_m as f32,
-        ez1: entry_z_m as f32,
+        ez0: if dem.is_some() { exit_z_m as f32 } else { 0.0_f32 },
+        ez1: if dem.is_some() {
+            entry_z_m as f32
+        } else {
+            (entry_z_m - exit_z_m) as f32
+        },
         dz_tot: (entry_z_m - exit_z_m) as f32,
         max_long_pct: robot.max_long_slope_pct,
         max_cross_pct: robot.max_cross_slope_pct,
@@ -1433,7 +1490,7 @@ fn eval_forward_turn_streaming_f32(
                 } else {
                     step_m.clamp(0.25, 2.5)
                 };
-                let n = (ceil(seg.length_m / max_step) as usize).max(1);
+                let n = (ceil(seg.length_m / max_step) as usize).clamp(1, MAX_SAMPLES_PER_SEG);
                 let ds_step = seg.length_m / n as f64;
                 let dx_step = c0 * ds_step;
                 let dy_step = s0 * ds_step;
@@ -1460,6 +1517,11 @@ fn eval_forward_turn_streaming_f32(
                 let cx = cur_pose.x_m - sign * r * s0;
                 let cy = cur_pose.y_m + sign * r * c0;
                 let omega = sign * inv_r;
+                let phi0 = cur_pose.heading_rad - sign * FRAC_PI_2;
+                let sweep = omega * seg.length_m;
+                if !HeadlandChecker::arc_inside_rect(cx, cy, r, phi0, sweep, x0, x1, y0, y1) {
+                    return Err(nan_hazard());
+                }
 
                 let max_step = if arc_cap_rad > 0.0 {
                     step_m.clamp(0.15, 1.0).min(arc_cap_rad * r)
@@ -1488,7 +1550,7 @@ fn eval_forward_turn_streaming_f32(
                 let span = interior_end - interior_start;
                 let mut last_s = interior_start;
                 if span > 1e-7 {
-                    let n = (ceil(span / max_step) as usize).max(1);
+                    let n = (ceil(span / max_step) as usize).clamp(1, MAX_SAMPLES_PER_SEG);
                     let ds = span / (n as f64);
                     let dth = omega * ds;
                     let (sd, cd) = sincos_small(dth);
@@ -1683,8 +1745,13 @@ fn eval_forward_turn_fused(
     } else {
         0.0
     };
-    let ez0 = exit_z_m as f32;
-    let ez1 = entry_z_m as f32;
+    let ez0 = if has_dem { exit_z_m as f32 } else { 0.0_f32 };
+    let ez1 = if has_dem {
+        entry_z_m as f32
+    } else {
+        (entry_z_m - exit_z_m) as f32
+    };
+    let z_off = if has_dem { 0.0_f64 } else { exit_z_m };
     let dz_tot = (entry_z_m - exit_z_m) as f32;
 
     let mut total_dist = 0.0_f64;
@@ -1730,7 +1797,7 @@ fn eval_forward_turn_fused(
             zs[3] = ez1;
         }
         for lane in 0..4 {
-            waypoints[k + lane][2] = zs[lane] as f64;
+            waypoints[k + lane][2] = z_off + (zs[lane] as f64);
         }
 
         let px = [prev_x, xs[0], xs[1], xs[2]];
@@ -1896,7 +1963,7 @@ fn eval_forward_turn_fused(
             };
             (lz, 0.0, 0.0)
         };
-        waypoints[k][2] = z as f64;
+        waypoints[k][2] = z_off + (z as f64);
 
         let dx = x - prev_x;
         let dy = y - prev_y;
@@ -2038,7 +2105,9 @@ fn evaluate_turn_candidate_scalar(
                         });
                     }
                 }
-                if !checker.polyline_inside(waypoints, effective_clearance) {
+                if !checker.polyline_inside(waypoints, effective_clearance)
+                    || !motion_arcs_inside_checker(start, &segs, r, checker, effective_clearance)
+                {
                     return Err(SegmentHazard::SlopeExceeded {
                         long_slope_pct: f32::NAN,
                         max_long_slope_pct: robot.max_long_slope_pct,
@@ -2080,7 +2149,9 @@ fn evaluate_turn_candidate_scalar(
                     });
                 }
             }
-            if !checker.polyline_inside(waypoints, effective_clearance) {
+            if !checker.polyline_inside(waypoints, effective_clearance)
+                || !motion_arcs_inside_checker(start, &segs, r, checker, effective_clearance)
+            {
                 return Err(SegmentHazard::SlopeExceeded {
                     long_slope_pct: f32::NAN,
                     max_long_slope_pct: robot.max_long_slope_pct,
@@ -2122,10 +2193,8 @@ fn evaluate_turn_candidate_scalar(
                 td += se.distance_m;
                 if is_rev {
                     rd += se.distance_m;
-                    twh += se.energy_wh * rev_pen;
-                } else {
-                    twh += se.energy_wh;
                 }
+                twh += se.energy_wh;
                 tdur += se.duration_s;
                 let al = fabs(se.long_slope_pct);
                 let ac = fabs(se.cross_slope_pct);
@@ -2148,11 +2217,10 @@ fn evaluate_turn_candidate_scalar(
         }
     }
     let uses_reverse = rev_dist > 1e-6;
-    let scrub_wh = headland_scrub_energy_wh(total_angle, max_long.max(max_cross), cfg)
-        * if uses_reverse { rev_pen } else { 1.0 };
+    let scrub_wh = headland_scrub_energy_wh(total_angle, max_long.max(max_cross), cfg);
     total_wh += scrub_wh;
     if uses_reverse {
-        let dwell_s = 3.0 * rev_pen;
+        let dwell_s = 3.0;
         total_dur += dwell_s;
         total_wh += (robot.aux_power_w as f64) * dwell_s / 3600.0;
     }
@@ -2309,7 +2377,7 @@ fn step_turn_batch8(
         let m = if act { 1.0_f32 } else { 0.0_f32 };
         let s = ss[l];
         let sh = shs[l];
-        let inv_h = 1.0_f32 / sh;
+        let inv_h = 1.0_f32 / sh.max(1e-12);
         let gx = 0.5_f32 * (st.prev_gx[l] + gxs[l]);
         let gy = 0.5_f32 * (st.prev_gy[l] + gys[l]);
         let cross_pct = if has_dem {
@@ -2325,7 +2393,7 @@ fn step_turn_batch8(
             & (abs_c <= ctx.max_cross_lim);
         st.lane_ok[l] &= (!act) | l_ok;
 
-        let inv_s = 1.0_f32 / s;
+        let inv_s = 1.0_f32 / s.max(1e-12);
         let p_mech = ctx.mg_v * (ctx.c_rr * (sh * inv_s) + (dzs[l] * inv_s));
         let p_drive = if p_mech >= 0.0 {
             p_mech * ctx.inv_drive
@@ -2372,9 +2440,6 @@ pub(crate) fn eval_antiparallel_dubins_batch8(
     }
 
     let dem = cfg.dem.as_ref();
-    let (ox, oy) = dem.map_or((items[0].exit_pose.x_m, items[0].exit_pose.y_m), |g| {
-        (g.origin_east_m, g.origin_north_m)
-    });
     let step_m = (cfg.arc_sample_step_m as f64).clamp(0.1, 2.0);
     let arc_cap_rad = turn_arc_cap_rad(cfg);
     let max_step_arc = if arc_cap_rad > 0.0 {
@@ -2483,7 +2548,7 @@ pub(crate) fn eval_antiparallel_dubins_batch8(
         let c_mid = tx * ca1 - sign * ty * sa1;
         let s_mid = ty * ca1 + sign * tx * sa1;
 
-        let req_clear = req_clear_cfg.min(d_exit.min(d_entry) * 0.95).max(0.0);
+        let req_clear = req_clear_cfg.min(d_exit.max(0.0).min(d_entry.max(0.0)));
         let cx1 = ex0 - sign * r * ty;
         let cy1 = ey0 + sign * r * tx;
         let x_mid = cx1 + sign * r * s_mid;
@@ -2493,17 +2558,33 @@ pub(crate) fn eval_antiparallel_dubins_batch8(
         let cx2 = x_str_end - sign * r * s_mid;
         let cy2 = y_str_end + sign * r * c_mid;
 
+        // Exact analytic arc containment (catches cardinal extrema between sampled vertices).
+        let c_lim = req_clear - 1e-6;
+        let bx0 = rect[0] + c_lim;
+        let bx1 = rect[1] - c_lim;
+        let by0 = rect[2] + c_lim;
+        let by1 = rect[3] - c_lim;
+        let phi1_0 = it.exit_pose.heading_rad - sign * FRAC_PI_2;
+        let phi2_0 = (it.exit_pose.heading_rad + sign * a1) - sign * FRAC_PI_2;
+        if !HeadlandChecker::arc_inside_rect(cx1, cy1, r, phi1_0, sign * a1, bx0, bx1, by0, by1)
+            || !HeadlandChecker::arc_inside_rect(cx2, cy2, r, phi2_0, sign * a2, bx0, bx1, by0, by1)
+        {
+            continue;
+        }
+
+        let (lox, loy) = dem.map_or((ex0, ey0), |g| (g.origin_east_m, g.origin_north_m));
+
         let micro1 = 0.008 * r;
         let micro2 = 0.008 * r;
         let span1 = len1 - micro1;
         let span2 = len2 - micro2;
-        let n1 = (ceil(span1 / max_step_arc) as usize).max(1);
+        let n1 = (ceil(span1 / max_step_arc) as usize).clamp(1, MAX_SAMPLES_PER_SEG);
         let n_s = if p > 1e-7 {
-            (ceil(p / max_step_str) as usize).max(1)
+            (ceil(p / max_step_str) as usize).clamp(1, MAX_SAMPLES_PER_SEG)
         } else {
             0
         };
-        let n2 = (ceil(span2 / max_step_arc) as usize).max(1);
+        let n2 = (ceil(span2 / max_step_arc) as usize).clamp(1, MAX_SAMPLES_PER_SEG);
         let ds1 = span1 / (n1 as f64);
         let ds2 = span2 / (n2 as f64);
 
@@ -2524,20 +2605,28 @@ pub(crate) fn eval_antiparallel_dubins_batch8(
         tys[l] = ty;
         c_mids[l] = c_mid;
         s_mids[l] = s_mid;
-        cx1s[l] = (cx1 - ox) as f32;
-        cy1s[l] = (cy1 - oy) as f32;
-        cx2s[l] = (cx2 - ox) as f32;
-        cy2s[l] = (cy2 - oy) as f32;
-        x0s[l] = (ex0 - ox) as f32;
-        y0s[l] = (ey0 - oy) as f32;
-        x1s[l] = (en0 - ox) as f32;
-        y1s[l] = (en1 - oy) as f32;
-        rx0s[l] = (rect[0] + req_clear - ox) as f32;
-        rx1s[l] = (rect[1] - req_clear - ox) as f32;
-        ry0s[l] = (rect[2] + req_clear - oy) as f32;
-        ry1s[l] = (rect[3] - req_clear - oy) as f32;
-        ez0s[l] = it.exit_z_m as f32;
-        ez1s[l] = it.entry_z_m as f32;
+        cx1s[l] = (cx1 - lox) as f32;
+        cy1s[l] = (cy1 - loy) as f32;
+        cx2s[l] = (cx2 - lox) as f32;
+        cy2s[l] = (cy2 - loy) as f32;
+        x0s[l] = (ex0 - lox) as f32;
+        y0s[l] = (ey0 - loy) as f32;
+        x1s[l] = (en0 - lox) as f32;
+        y1s[l] = (en1 - loy) as f32;
+        rx0s[l] = (bx0 - lox) as f32;
+        rx1s[l] = (bx1 - lox) as f32;
+        ry0s[l] = (by0 - loy) as f32;
+        ry1s[l] = (by1 - loy) as f32;
+        ez0s[l] = if dem.is_some() {
+            it.exit_z_m as f32
+        } else {
+            0.0_f32
+        };
+        ez1s[l] = if dem.is_some() {
+            it.entry_z_m as f32
+        } else {
+            (it.entry_z_m - it.exit_z_m) as f32
+        };
         dz_tots[l] = (it.entry_z_m - it.exit_z_m) as f32;
         let tot_l = len1 + p + len2;
         inv_tls[l] = if tot_l > 1e-9 {
@@ -2798,7 +2887,7 @@ pub(crate) fn eval_antiparallel_dubins_batch8(
             }
         }
         step_turn_batch8(nx, ny, s_acc, act, is_final, dem, &ctx, &mut st);
-        if phase == 5 {
+        if phase == 5 || !st.lane_ok.iter().any(|&ok| ok) {
             break;
         }
     }
@@ -2950,12 +3039,38 @@ pub fn plan_headland_turn(
     force_fishtail: bool,
 ) -> Result<HeadlandTurn, PlanError> {
     robot.validate()?;
+    crate::planner::validate_config(cfg)?;
     crate::geometry::validate_headland_polygon(headland_boundary)?;
+    let vals = [
+        exit_pose.x_m,
+        exit_pose.y_m,
+        exit_pose.heading_rad,
+        exit_z_m,
+        entry_pose.x_m,
+        entry_pose.y_m,
+        entry_pose.heading_rad,
+        entry_z_m,
+    ];
+    if vals.iter().any(|v| !v.is_finite()) {
+        return Err(PlanError::InvalidInput(String::from(
+            "headland turn pose or elevation contains non-finite value",
+        )));
+    }
+    let exit_norm = Pose2D {
+        x_m: exit_pose.x_m,
+        y_m: exit_pose.y_m,
+        heading_rad: wrap_angle(exit_pose.heading_rad),
+    };
+    let entry_norm = Pose2D {
+        x_m: entry_pose.x_m,
+        y_m: entry_pose.y_m,
+        heading_rad: wrap_angle(entry_pose.heading_rad),
+    };
     let checker = HeadlandChecker::new(headland_boundary);
     plan_headland_turn_checked(
-        exit_pose,
+        exit_norm,
         exit_z_m,
-        entry_pose,
+        entry_norm,
         entry_z_m,
         checker,
         robot,
@@ -3020,7 +3135,7 @@ pub(crate) fn materialize_headland_turn_from_spec(
     if spec.is_skid_steer {
         let dist = dist_2d([exit_pose.x_m, exit_pose.y_m], [entry_pose.x_m, entry_pose.y_m]);
         let n = if dist > 1e-6 {
-            (ceil(dist / step_m) as usize).max(1)
+            (ceil(dist / step_m) as usize).clamp(1, MAX_SAMPLES_PER_SEG)
         } else {
             1
         };
@@ -3090,8 +3205,7 @@ pub(crate) fn plan_headland_turn_spec_checked(
     }
     let req_clearance = (cfg.headland_clearance_m as f64)
         .max(0.0)
-        .min(d_exit.min(d_entry) * 0.95)
-        .max(0.0);
+        .min(d_exit.max(0.0).min(d_entry.max(0.0)));
 
     let r = robot.min_turn_radius_m as f64;
     if r <= 1e-9 {
@@ -3180,88 +3294,80 @@ pub(crate) fn plan_headland_turn_spec_checked(
             la.total_cmp(&lb)
         });
         let need_goal_check = fam != 2;
-        for clearance in [req_clearance, 0.0_f64] {
-            for &(kind, segs) in group.iter() {
-                let cand_len = segs[0].length_m + segs[1].length_m + segs[2].length_m;
-                if let Some((ref cur_best, _)) = best_forward {
-                    if !force_fishtail && cand_len > (cur_best.distance_m as f64) * 1.25 + 0.5 {
+        for &(kind, segs) in group.iter() {
+            let cand_len = segs[0].length_m + segs[1].length_m + segs[2].length_m;
+            if let Some((ref cur_best, _)) = best_forward {
+                if !force_fishtail && cand_len > (cur_best.distance_m as f64) * 1.25 + 0.5 {
+                    break;
+                }
+            }
+            if force_fishtail {
+                if let Some((ref cur_best, _)) = best_reverse {
+                    if cand_len > (cur_best.distance_m as f64) * 1.25 + 0.5 {
                         break;
                     }
                 }
-                if force_fishtail {
-                    if let Some((ref cur_best, _)) = best_reverse {
-                        if cand_len > (cur_best.distance_m as f64) * 1.25 + 0.5 {
-                            break;
-                        }
-                    }
-                }
-                let total_ang: f64 = segs
-                    .iter()
-                    .map(|s| match s.kind {
-                        MotionKind::Straight => 0.0,
-                        MotionKind::LeftArc | MotionKind::RightArc => s.length_m / r,
-                    })
-                    .sum();
-                if total_ang > 1.9 * TAU {
-                    continue;
-                }
-                match evaluate_turn_candidate_scalar(
-                    kind,
-                    exit_pose,
-                    entry_pose,
-                    exit_z_m,
-                    entry_z_m,
-                    segs,
-                    need_goal_check,
-                    checker,
-                    clearance,
-                    robot,
-                    cfg,
-                    scratch_wps,
-                    scratch_rev,
-                ) {
-                    Ok(turn) => {
-                        if (turn.max_curvature_inv_m as f64) > max_curv_limit {
-                            continue;
-                        }
-                        let slot = if turn.uses_reverse {
-                            &mut best_reverse
-                        } else {
-                            &mut best_forward
-                        };
-                        let better = match slot {
-                            None => true,
-                            Some((cur, _)) => {
-                                let score_new =
-                                    turn.energy_wh as f64 + 0.002 * (turn.distance_m as f64);
-                                let score_cur =
-                                    cur.energy_wh as f64 + 0.002 * (cur.distance_m as f64);
-                                score_new < score_cur
-                            }
-                        };
-                        if better {
-                            *slot = Some((
-                                turn,
-                                TurnSpec {
-                                    segs,
-                                    is_skid_steer: false,
-                                },
-                            ));
-                        }
-                    }
-                    Err(h) => {
-                        let SegmentHazard::SlopeExceeded { long_slope_pct, .. } = h;
-                        if !long_slope_pct.is_nan() {
-                            saw_hazard = Some(h);
-                        }
-                    }
-                }
             }
-            if best_forward.is_some() || best_reverse.is_some() {
-                break;
+            let total_ang: f64 = segs
+                .iter()
+                .map(|s| match s.kind {
+                    MotionKind::Straight => 0.0,
+                    MotionKind::LeftArc | MotionKind::RightArc => s.length_m / r,
+                })
+                .sum();
+            if total_ang > 1.9 * TAU {
+                continue;
             }
-            if clearance <= 0.0 {
-                break;
+            match evaluate_turn_candidate_scalar(
+                kind,
+                exit_pose,
+                entry_pose,
+                exit_z_m,
+                entry_z_m,
+                segs,
+                need_goal_check,
+                checker,
+                req_clearance,
+                robot,
+                cfg,
+                scratch_wps,
+                scratch_rev,
+            ) {
+                Ok(turn) => {
+                    if (turn.max_curvature_inv_m as f64) > max_curv_limit {
+                        continue;
+                    }
+                    let slot = if turn.uses_reverse {
+                        &mut best_reverse
+                    } else {
+                        &mut best_forward
+                    };
+                    let better = match slot {
+                        None => true,
+                        Some((cur, _)) => {
+                            let score_new =
+                                turn.energy_wh as f64 + 0.002 * (turn.distance_m as f64);
+                            let score_cur =
+                                cur.energy_wh as f64 + 0.002 * (cur.distance_m as f64);
+                            score_new < score_cur
+                        }
+                    };
+                    if better {
+                        *slot = Some((
+                            turn,
+                            TurnSpec {
+                                segs,
+                                is_skid_steer: false,
+                            },
+                        ));
+                    }
+                }
+                Err(h) => {
+                    let SegmentHazard::SlopeExceeded { long_slope_pct, .. } = h;
+                    if !long_slope_pct.is_nan() {
+                        saw_hazard = Some(h);
+                    }
+                }
             }
         }
         if best_forward.is_some() || (force_fishtail && best_reverse.is_some()) {
@@ -3300,6 +3406,44 @@ pub(crate) fn plan_headland_turn_spec_checked(
     }
 }
 
+/// Closed-form maximum lateral cross-slope (`%`) experienced during an in-place skid-steer
+/// pivot at `xy` sweeping from `h_from` to `h_to` along the shortest angular arc.
+#[inline]
+pub(crate) fn skid_steer_pivot_max_cross_slope(
+    xy: [f64; 2],
+    h_from: f64,
+    h_to: f64,
+    dem: Option<&DemGrid>,
+) -> f64 {
+    let Some(grid) = dem else {
+        return 0.0;
+    };
+    let (gx, gy) = grid.sample_gradient(xy[0], xy[1]);
+    let grad_mag = hypot(gx, gy);
+    if grad_mag <= 1e-12 {
+        return 0.0;
+    }
+    let c0 = fabs(100.0 * (-gx * sin(h_from) + gy * cos(h_from)));
+    let c1 = fabs(100.0 * (-gx * sin(h_to) + gy * cos(h_to)));
+    let mut best = c0.max(c1);
+    let delta = angle_diff(h_to, h_from);
+    if fabs(delta) > 1e-9 {
+        let th_max = atan2(-gx, gy);
+        let th_min = wrap_angle(th_max + PI);
+        for cand in [th_max, th_min] {
+            let in_span = if delta > 0.0 {
+                wrap_angle_2pi(cand - h_from) <= delta + 1e-9
+            } else {
+                wrap_angle_2pi(h_from - cand) <= (-delta) + 1e-9
+            };
+            if in_span {
+                best = best.max(100.0 * grad_mag);
+            }
+        }
+    }
+    best
+}
+
 #[allow(clippy::too_many_arguments)]
 fn plan_skid_steer_turn_eval(
     exit_pose: Pose2D,
@@ -3315,7 +3459,7 @@ fn plan_skid_steer_turn_eval(
     let dist = dist_2d([exit_pose.x_m, exit_pose.y_m], [entry_pose.x_m, entry_pose.y_m]);
     let step_m = (cfg.arc_sample_step_m as f64).clamp(0.1, 2.0);
     let n = if dist > 1e-6 {
-        (ceil(dist / step_m) as usize).max(1)
+        (ceil(dist / step_m) as usize).clamp(1, MAX_SAMPLES_PER_SEG)
     } else {
         1
     };
@@ -3331,17 +3475,15 @@ fn plan_skid_steer_turn_eval(
         waypoints.push([x, y, t * dist]);
     }
 
-    if !checker.polyline_inside(waypoints, effective_clearance)
-        && !checker.polyline_inside(waypoints, 0.0)
-    {
+    if !checker.polyline_inside(waypoints, effective_clearance) {
         return Err(PlanError::InfeasibleHeadlandTurn {
             from_row_id: 0,
             to_row_id: 0,
-            reason: String::from("skid-steer transit leaves headland boundary"),
+            reason: String::from("skid-steer transit leaves headland clearance boundary"),
         });
     }
 
-    let (total_dist, mut total_dur, mut total_wh, max_long, max_cross) =
+    let (total_dist, mut total_dur, mut total_wh, max_long, mut max_cross) =
         eval_forward_turn_fused(waypoints, exit_z_m, entry_z_m, dist, robot, cfg.dem.as_ref())
             .map_err(|hazard| PlanError::HazardDetected {
                 row_id: None,
@@ -3349,13 +3491,50 @@ fn plan_skid_steer_turn_eval(
                 hazard,
             })?;
 
-    let total_angle = if dist > 1e-6 {
+    let (total_angle, pivot_cross) = if dist > 1e-6 {
         let seg_h = heading_2d([exit_pose.x_m, exit_pose.y_m], [entry_pose.x_m, entry_pose.y_m]);
-        fabs(angle_diff(seg_h, exit_pose.heading_rad))
-            + fabs(angle_diff(entry_pose.heading_rad, seg_h))
+        let p1 = skid_steer_pivot_max_cross_slope(
+            [exit_pose.x_m, exit_pose.y_m],
+            exit_pose.heading_rad,
+            seg_h,
+            cfg.dem.as_ref(),
+        );
+        let p2 = skid_steer_pivot_max_cross_slope(
+            [entry_pose.x_m, entry_pose.y_m],
+            seg_h,
+            entry_pose.heading_rad,
+            cfg.dem.as_ref(),
+        );
+        (
+            fabs(angle_diff(seg_h, exit_pose.heading_rad))
+                + fabs(angle_diff(entry_pose.heading_rad, seg_h)),
+            p1.max(p2),
+        )
     } else {
-        fabs(angle_diff(entry_pose.heading_rad, exit_pose.heading_rad))
+        let p = skid_steer_pivot_max_cross_slope(
+            [exit_pose.x_m, exit_pose.y_m],
+            exit_pose.heading_rad,
+            entry_pose.heading_rad,
+            cfg.dem.as_ref(),
+        );
+        (fabs(angle_diff(entry_pose.heading_rad, exit_pose.heading_rad)), p)
     };
+
+    if pivot_cross > (robot.max_cross_slope_pct as f64) + 1e-5 {
+        return Err(PlanError::HazardDetected {
+            row_id: None,
+            segment_index: 0,
+            hazard: SegmentHazard::SlopeExceeded {
+                long_slope_pct: 0.0,
+                max_long_slope_pct: robot.max_long_slope_pct,
+                cross_slope_pct: pivot_cross as f32,
+                max_cross_slope_pct: robot.max_cross_slope_pct,
+            },
+        });
+    }
+    if pivot_cross > max_cross {
+        max_cross = pivot_cross;
+    }
 
     total_wh += headland_scrub_energy_wh(total_angle, max_long.max(max_cross), cfg);
     let spin_dur = total_angle / 0.8;
@@ -3383,45 +3562,80 @@ pub(crate) struct TransitCost {
     pub(crate) wh: f64,
     pub(crate) max_long: f64,
     pub(crate) max_cross: f64,
+    pub(crate) max_curv: f64,
     /// `0` = direct, `1` = west corridor, `2` = east corridor.
     pub(crate) corridor_kind: u8,
+}
+
+/// Deterministic X coordinate of the West (`kind == 1`) or East (`kind == 2`) perimeter
+/// corridor, adjusted when `R_min > 0` so Corner 1 is either eliminated (`L0 == 0`) or has
+/// `L0 >= R_min` for an exact radius-`R_min` quarter-circle fillet.
+#[inline]
+fn corridor_side_x(
+    dock_x: f64,
+    field_bbox: [f64; 4],
+    margin: f64,
+    r: f64,
+    corridor_kind: u8,
+) -> f64 {
+    match corridor_kind {
+        1 => {
+            let mut wx = field_bbox[0] - margin;
+            if r > 1e-9 {
+                if dock_x < wx && wx - dock_x < r {
+                    wx = dock_x;
+                } else if dock_x > wx && dock_x - wx < r {
+                    wx = dock_x - r;
+                }
+            }
+            wx
+        }
+        2 => {
+            let mut ex = field_bbox[1] + margin;
+            if r > 1e-9 {
+                if dock_x > ex && dock_x - ex < r {
+                    ex = dock_x;
+                } else if dock_x < ex && ex - dock_x < r {
+                    ex = dock_x + r;
+                }
+            }
+            ex
+        }
+        _ => dock_x,
+    }
 }
 
 #[inline]
 fn build_transit_corners(
     p_from: [f64; 3],
     p_to: [f64; 3],
-    field_bbox: [f64; 4],
-    margin: f64,
+    side_x: f64,
     corridor_kind: u8,
 ) -> ([[f64; 2]; 4], usize) {
     match corridor_kind {
-        1 => {
-            let west_x = field_bbox[0] - margin;
-            (
-                [
-                    [p_from[0], p_from[1]],
-                    [west_x, p_from[1]],
-                    [west_x, p_to[1]],
-                    [p_to[0], p_to[1]],
-                ],
-                4,
-            )
-        }
-        2 => {
-            let east_x = field_bbox[1] + margin;
-            (
-                [
-                    [p_from[0], p_from[1]],
-                    [east_x, p_from[1]],
-                    [east_x, p_to[1]],
-                    [p_to[0], p_to[1]],
-                ],
-                4,
-            )
-        }
-        _ => ([[p_from[0], p_from[1]], [p_to[0], p_to[1]], [0.0, 0.0], [0.0, 0.0]], 2),
+        1 | 2 => (
+            [
+                [p_from[0], p_from[1]],
+                [side_x, p_from[1]],
+                [side_x, p_to[1]],
+                [p_to[0], p_to[1]],
+            ],
+            4,
+        ),
+        _ => (
+            [[p_from[0], p_from[1]], [p_to[0], p_to[1]], [0.0, 0.0], [0.0, 0.0]],
+            2,
+        ),
     }
+}
+
+#[inline]
+fn fillet_arc_steps(r: f64, cfg: &PlannerConfig) -> usize {
+    let arc_step = (cfg.arc_sample_step_m as f64)
+        .clamp(0.1, 2.0)
+        .min(0.25 * r)
+        .max(0.05);
+    (ceil(FRAC_PI_2 * r / arc_step) as usize).clamp(4, 256)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -3479,6 +3693,53 @@ fn eval_single_leg_both_dirs(
         return Ok(BiLegEval::zero());
     }
 
+    // Exact `f64` evaluation when no DEM is present (single linear leg, full precision at any
+    // altitude — prevents `f32` cancellation in `z_b - z_a` at `>= 1000 m`).
+    if dem.is_none() {
+        let dz = z_b - z_a;
+        let long_pct = 100.0 * dz / d;
+        let abs_l = fabs(long_pct);
+        if abs_l > (robot.max_long_slope_pct as f64) + 1e-5 {
+            return Err(SegmentHazard::SlopeExceeded {
+                long_slope_pct: long_pct as f32,
+                max_long_slope_pct: robot.max_long_slope_pct,
+                cross_slope_pct: 0.0,
+                max_cross_slope_pct: robot.max_cross_slope_pct,
+            });
+        }
+        let v = (robot.headland_speed_m_s as f64).max(1e-6);
+        let mg_v = (robot.mass_kg as f64) * crate::types::GRAVITY_M_S2 * v;
+        let inv_drive = 1.0 / (robot.drive_efficiency as f64);
+        let regen = robot.regen_efficiency as f64;
+        let aux = robot.aux_power_w as f64;
+        let ds = sqrt(d * d + dz * dz);
+        let inv_ds = 1.0 / ds;
+        let roll_t = (robot.rolling_coeff as f64) * (d * inv_ds);
+        let grade_t = dz * inv_ds;
+        let p_fwd = mg_v * (roll_t + grade_t);
+        let p_rev = mg_v * (roll_t - grade_t);
+        let pd_fwd = if p_fwd >= 0.0 {
+            p_fwd * inv_drive
+        } else {
+            p_fwd * regen
+        };
+        let pd_rev = if p_rev >= 0.0 {
+            p_rev * inv_drive
+        } else {
+            p_rev * regen
+        };
+        let dur = ds / v;
+        let dur_h = dur / 3600.0;
+        return Ok(BiLegEval {
+            dist: ds,
+            dur,
+            wh_fwd: (pd_fwd + aux).max(0.0) * dur_h,
+            wh_rev: (pd_rev + aux).max(0.0) * dur_h,
+            max_long: abs_l,
+            max_cross: 0.0,
+        });
+    }
+
     let c_rr = robot.rolling_coeff;
     let v = robot.headland_speed_m_s.max(1e-6);
     let inv_v = 1.0_f32 / v;
@@ -3490,11 +3751,7 @@ fn eval_single_leg_both_dirs(
     let mg_v = robot.mass_kg * (crate::types::GRAVITY_M_S2 as f32) * v;
     let inv_3600 = 1.0_f32 / 3600.0;
 
-    let n = if dem.is_some() {
-        (ceil(d / step_m) as usize).max(1)
-    } else {
-        1
-    };
+    let n = (ceil(d / step_m) as usize).clamp(1, MAX_SAMPLES_PER_SEG);
     let ux = ((b[0] - a[0]) / d) as f32;
     let uy = ((b[1] - a[1]) / d) as f32;
     let ds_horiz = (d / (n as f64)) as f32;
@@ -3853,19 +4110,6 @@ fn eval_single_leg_both_dirs(
     })
 }
 
-#[inline]
-fn corners_bend_angle(corners: &[[f64; 2]]) -> f64 {
-    let mut bend_ang = 0.0;
-    for w in corners.windows(3) {
-        if dist_2d(w[0], w[1]) > 1e-6 && dist_2d(w[1], w[2]) > 1e-6 {
-            let h1 = heading_2d(w[0], w[1]);
-            let h2 = heading_2d(w[1], w[2]);
-            bend_ang += fabs(angle_diff(h2, h1));
-        }
-    }
-    bend_ang
-}
-
 /// Out-of-line cold wrapper for `eval_single_leg_both_dirs` (called once per mission for
 /// `leg0`, or on `dem == None` multi-corner paths) so `BuildRowsChunkOp` only inlines ONE copy.
 #[allow(clippy::too_many_arguments)]
@@ -3882,51 +4126,9 @@ fn eval_single_leg_both_dirs_cold(
     eval_single_leg_both_dirs(a, z_a, b, z_b, step_m, robot, dem)
 }
 
-/// Evaluates BOTH directions of a multi-corner headland path in a single pass.
-#[inline(never)]
-fn eval_corner_path_both_dirs(
-    corners: &[[f64; 2]],
-    z_start: f64,
-    z_end: f64,
-    step_m: f64,
-    robot: &RobotProfile,
-    cfg: &PlannerConfig,
-) -> Result<(BiLegEval, f64), SegmentHazard> {
-    let dem = cfg.dem.as_ref();
-    let mut total_horiz = 0.0;
-    for win in corners.windows(2) {
-        total_horiz += dist_2d(win[0], win[1]);
-    }
-    let mut acc = BiLegEval::zero();
-    let mut s_acc = 0.0;
-    let last_leg_idx = corners.len().saturating_sub(2);
-    let mut cur_z = z_start;
-    for (leg_idx, win) in corners.windows(2).enumerate() {
-        let d = dist_2d(win[0], win[1]);
-        if d <= 1e-9 {
-            continue;
-        }
-        let next_z = if leg_idx == last_leg_idx {
-            z_end
-        } else if let Some(grid) = dem {
-            grid.sample_elevation(win[1][0], win[1][1])
-        } else if total_horiz > 1e-9 {
-            z_start + ((s_acc + d) / total_horiz) * (z_end - z_start)
-        } else {
-            z_start
-        };
-        let leg = eval_single_leg_both_dirs_cold(win[0], cur_z, win[1], next_z, step_m, robot, dem)?;
-        acc = acc.combine(leg);
-        cur_z = next_z;
-        s_acc += d;
-    }
-    let bend_ang = corners_bend_angle(corners);
-    let scrub = headland_scrub_energy_wh(bend_ang, acc.max_long.max(acc.max_cross), cfg);
-    Ok((acc, scrub))
-}
-
 /// Evaluates a single short straight sub-step (`d <= step_m`, `n = 1`) in both directions
-/// without duplicating the 8-wide loop (used for vertical corridor prefix extension & remainders).
+/// without duplicating the 8-wide loop (used for vertical corridor prefix extension, fillets,
+/// and remainders).
 #[inline(always)]
 fn eval_one_step_both_dirs(
     a: [f64; 2],
@@ -3945,10 +4147,14 @@ fn eval_one_step_both_dirs(
     let dsh = d as f32;
     let dz = (z_b - z_a) as f32;
     let long_pct = 100.0_f32 * dz / dsh;
-    let (_, gx0, gy0) =
-        dem.sample_elev_and_grad_f32((a[0] - dem.origin_east_m) as f32, (a[1] - dem.origin_north_m) as f32);
-    let (_, gx1, gy1) =
-        dem.sample_elev_and_grad_f32((b[0] - dem.origin_east_m) as f32, (b[1] - dem.origin_north_m) as f32);
+    let (_, gx0, gy0) = dem.sample_elev_and_grad_f32(
+        (a[0] - dem.origin_east_m) as f32,
+        (a[1] - dem.origin_north_m) as f32,
+    );
+    let (_, gx1, gy1) = dem.sample_elev_and_grad_f32(
+        (b[0] - dem.origin_east_m) as f32,
+        (b[1] - dem.origin_north_m) as f32,
+    );
     let cross_pct = 100.0_f32 * (0.5_f32 * (gx0 + gx1) * (-uy) + 0.5_f32 * (gy0 + gy1) * ux);
     let abs_l = fabs_f32(long_pct);
     let abs_c = fabs_f32(cross_pct);
@@ -3993,19 +4199,124 @@ fn eval_one_step_both_dirs(
     })
 }
 
+/// Evaluates a single 90° quarter-circle corridor fillet in BOTH directions (`a -> b` and
+/// `b -> a`) against `dem` using the exact same angular discretization emitted by
+/// `push_quarter_fillet_xy`.
+///
+/// - `is_corner1 == true`: horizontal (`sx` along X) turning into vertical (`sy` along Y)
+///   around center `(corner_x - sx * r, corner_y + sy * r)`.
+/// - `is_corner1 == false`: vertical (`sy` along Y) turning into horizontal (`sx` along X)
+///   around center `(corner_x + sx * r, corner_y - sy * r)`.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn eval_quarter_fillet_both_dirs_dem(
+    corner_x: f64,
+    corner_y: f64,
+    sx: f64,
+    sy: f64,
+    r: f64,
+    is_corner1: bool,
+    n_arc: usize,
+    z_start: f64,
+    z_end: f64,
+    robot: &RobotProfile,
+    dem: &DemGrid,
+) -> Result<BiLegEval, SegmentHazard> {
+    let mut acc = BiLegEval::zero();
+    let (mut prev_p, mut prev_z) = if is_corner1 {
+        ([corner_x - sx * r, corner_y], z_start)
+    } else {
+        ([corner_x, corner_y - sy * r], z_start)
+    };
+    let du = FRAC_PI_2 / (n_arc as f64);
+    for k in 1..=n_arc {
+        let u = (k as f64) * du;
+        let next_p = if is_corner1 {
+            [
+                (corner_x - sx * r) + sx * r * sin(u),
+                (corner_y + sy * r) - sy * r * cos(u),
+            ]
+        } else {
+            [
+                (corner_x + sx * r) - sx * r * cos(u),
+                (corner_y - sy * r) + sy * r * sin(u),
+            ]
+        };
+        let next_z = if k == n_arc {
+            z_end
+        } else {
+            dem.sample_elevation(next_p[0], next_p[1])
+        };
+        let step = eval_one_step_both_dirs(prev_p, prev_z, next_p, next_z, robot, dem)?;
+        acc = acc.combine(step);
+        prev_p = next_p;
+        prev_z = next_z;
+    }
+    Ok(acc)
+}
+
+/// Evaluates BOTH directions of a filleted perimeter corridor when `dem.is_none()` using the
+/// exact same waypoint discretization as [`materialize_headland_transit`].
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn eval_corridor_no_dem_both_dirs(
+    dock_xyz_m: [f64; 3],
+    row_pt: [f64; 3],
+    side_x: f64,
+    t1: f64,
+    t2: f64,
+    step_m: f64,
+    robot: &RobotProfile,
+    cfg: &PlannerConfig,
+) -> Result<(BiLegEval, f64), SegmentHazard> {
+    let wps = build_corridor_waypoints_xy_z(
+        dock_xyz_m,
+        row_pt,
+        side_x,
+        t1,
+        t2,
+        step_m,
+        robot,
+        cfg,
+        None,
+    );
+    let mut acc = BiLegEval::zero();
+    for win in wps.windows(2) {
+        let step = eval_single_leg_both_dirs_cold(
+            [win[0][0], win[0][1]],
+            win[0][2],
+            [win[1][0], win[1][1]],
+            win[1][2],
+            step_m,
+            robot,
+            None,
+        )?;
+        acc = acc.combine(step);
+    }
+    let l0 = fabs(side_x - dock_xyz_m[0]);
+    let l2 = fabs(row_pt[0] - side_x);
+    let bend_ang = (if l0 > 1e-6 { FRAC_PI_2 } else { 0.0 })
+        + (if l2 > 1e-6 { FRAC_PI_2 } else { 0.0 });
+    let scrub = headland_scrub_energy_wh(bend_ang, acc.max_long.max(acc.max_cross), cfg);
+    Ok((acc, scrub))
+}
+
 /// 1D cumulative prefix table along one vertical perimeter corridor (`x = side_x`), indexed by
-/// integer `step_m` increments from `dock_y` in `+Y` (`pos`) and `-Y` (`neg`). Replaces the old
-/// exact-`y` linear scan so fields with varying row lengths achieve O(1) prefix lookups.
+/// integer `step_m` increments from `y_start1 = dock_y + sign * t1` in `+Y` (`pos`) and `-Y`
+/// (`neg`). Base entries store `Leg 0 (trimmed) + Fillet 1` for each vertical direction so
+/// evaluation and materialization share the exact same filleted trajectory and vertex grid.
 #[derive(Default, Debug)]
 struct VertCorridorPrefix {
-    leg0: Option<(f64, Result<BiLegEval, SegmentHazard>)>,
+    pos_base: Option<(f64, Result<BiLegEval, SegmentHazard>)>,
+    neg_base: Option<(f64, Result<BiLegEval, SegmentHazard>)>,
     pos: Vec<(f64, Result<BiLegEval, SegmentHazard>)>,
     neg: Vec<(f64, Result<BiLegEval, SegmentHazard>)>,
 }
 
 impl VertCorridorPrefix {
     fn clear(&mut self) {
-        self.leg0 = None;
+        self.pos_base = None;
+        self.neg_base = None;
         self.pos.clear();
         self.neg.clear();
     }
@@ -4013,14 +4324,16 @@ impl VertCorridorPrefix {
 
 /// Mission-scoped cache for shared `dock <-> headland_corner` perimeter transit legs.
 ///
-/// Precomputes the shared West/East dock-to-corridor legs once and extends 1D vertical corridor
-/// prefix tables lazily in `step_m` increments so per-row vertical prefix evaluation is O(1) + 1
-/// short remainder step even when every row has a distinct endpoint `y`.
+/// Precomputes the shared West/East dock-to-corridor legs (including radius-`R_min` Corner 1
+/// fillets when `R_min > 0`) once and extends 1D vertical corridor prefix tables lazily in
+/// `step_m` increments so per-row vertical prefix evaluation is O(1) + 1 short remainder step
+/// even when every row has a distinct endpoint `y`.
 #[derive(Default, Debug)]
 pub(crate) struct DockTransitCache {
     dock_xyz_m: [f64; 3],
     field_bbox: [f64; 4],
     margin: f64,
+    r_min: f64,
     step_m: f64,
     west_x: f64,
     east_x: f64,
@@ -4049,24 +4362,31 @@ impl DockTransitCache {
         robot: &RobotProfile,
         cfg: &PlannerConfig,
     ) {
-        let margin = (robot.min_turn_radius_m as f64).max(1.5);
+        let r_min = robot.min_turn_radius_m as f64;
+        let margin = r_min.max(1.5);
         self.dock_xyz_m = dock_xyz_m;
         self.field_bbox = field_bbox;
         self.margin = margin;
+        self.r_min = r_min;
         self.step_m = transit_step_m(cfg);
-        self.west_x = field_bbox[0] - margin;
-        self.east_x = field_bbox[1] + margin;
+        self.west_x = corridor_side_x(dock_xyz_m[0], field_bbox, margin, r_min, 1);
+        self.east_x = corridor_side_x(dock_xyz_m[0], field_bbox, margin, r_min, 2);
         self.has_dem = cfg.dem.is_some();
         self.west.clear();
         self.east.clear();
     }
 
+    /// Evaluates `Leg 0 (trimmed) + Fillet 1 + Vertical Leg 1 (to y_end1)` on `x = side_x`.
+    #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     fn get_or_eval_prefix(
         &mut self,
         corridor_kind: u8,
-        y_to: f64,
+        sign_y: f64,
+        t1: f64,
+        y_end1: f64,
         robot: &RobotProfile,
+        cfg: &PlannerConfig,
         dem: &DemGrid,
     ) -> (f64, Result<BiLegEval, SegmentHazard>) {
         let side_x = if corridor_kind == 1 {
@@ -4078,67 +4398,118 @@ impl DockTransitCache {
         let dock_y = self.dock_xyz_m[1];
         let dock_z = self.dock_xyz_m[2];
         let step_m = self.step_m;
+        let y_start1 = dock_y + sign_y * t1;
         let vp = if corridor_kind == 1 {
             &mut self.west
         } else {
             &mut self.east
         };
-
-        let (z1, leg0_res) = *vp.leg0.get_or_insert_with(|| {
-            let z_side = dem.sample_elevation(side_x, dock_y);
-            let l0 = eval_single_leg_both_dirs_cold(
-                [dock_x, dock_y],
-                dock_z,
-                [side_x, dock_y],
-                z_side,
-                step_m,
-                robot,
-                Some(dem),
-            );
-            (z_side, l0)
-        });
-        let z2 = dem.sample_elevation(side_x, y_to);
-        let Ok(l0) = leg0_res else {
-            return (z2, leg0_res);
+        let base_slot = if sign_y >= 0.0 {
+            &mut vp.pos_base
+        } else {
+            &mut vp.neg_base
         };
 
-        let dy = y_to - dock_y;
+        let (z_start1, base_res) = *base_slot.get_or_insert_with(|| {
+            let z_s1 = if t1 <= 1e-9 && fabs(side_x - dock_x) <= 1e-9 {
+                dock_z
+            } else {
+                dem.sample_elevation(side_x, y_start1)
+            };
+            let sx0 = if side_x >= dock_x { 1.0 } else { -1.0 };
+            let p1_in_x = side_x - sx0 * t1;
+            let l0_len = fabs(p1_in_x - dock_x);
+            let (z_p1_in, l0_res) = if l0_len > 1e-9 {
+                let z_in = if t1 > 1e-9 {
+                    dem.sample_elevation(p1_in_x, dock_y)
+                } else {
+                    z_s1
+                };
+                let ev = eval_single_leg_both_dirs_cold(
+                    [dock_x, dock_y],
+                    dock_z,
+                    [p1_in_x, dock_y],
+                    z_in,
+                    step_m,
+                    robot,
+                    Some(dem),
+                );
+                (z_in, ev)
+            } else {
+                (dock_z, Ok(BiLegEval::zero()))
+            };
+            let combined = match l0_res {
+                Err(h) => Err(h),
+                Ok(l0) => {
+                    if t1 > 1e-9 {
+                        let n_arc = fillet_arc_steps(t1, cfg);
+                        eval_quarter_fillet_both_dirs_dem(
+                            side_x,
+                            dock_y,
+                            sx0,
+                            sign_y,
+                            t1,
+                            true,
+                            n_arc,
+                            z_p1_in,
+                            z_s1,
+                            robot,
+                            dem,
+                        )
+                        .map(|f1| l0.combine(f1))
+                    } else {
+                        Ok(l0)
+                    }
+                }
+            };
+            (z_s1, combined)
+        });
+
+        let z_end1 = dem.sample_elevation(side_x, y_end1);
+        let Ok(base) = base_res else {
+            return (z_end1, base_res);
+        };
+
+        let dy = y_end1 - y_start1;
         let abs_dy = fabs(dy);
         if abs_dy <= 1e-9 {
-            return (z1, Ok(l0));
+            return (z_start1, Ok(base));
         }
 
         let steps_f = abs_dy / step_m;
-        let k = if steps_f.is_finite() && (0.0..=2048.0).contains(&steps_f) {
+        let k = if steps_f.is_finite() && (0.0..=(MAX_CORRIDOR_PREFIX_STEPS as f64)).contains(&steps_f) {
             steps_f as usize
         } else {
             let res = eval_single_leg_both_dirs_cold(
-                [side_x, dock_y],
-                z1,
-                [side_x, y_to],
-                z2,
+                [side_x, y_start1],
+                z_start1,
+                [side_x, y_end1],
+                z_end1,
                 step_m,
                 robot,
                 Some(dem),
             )
-            .map(|l1| l0.combine(l1));
-            return (z2, res);
+            .map(|l1| base.combine(l1));
+            return (z_end1, res);
         };
 
-        let sign = if dy >= 0.0 { 1.0 } else { -1.0 };
-        let table = if dy >= 0.0 { &mut vp.pos } else { &mut vp.neg };
+        let table = if sign_y >= 0.0 {
+            &mut vp.pos
+        } else {
+            &mut vp.neg
+        };
         if table.is_empty() {
-            table.push((z1, Ok(BiLegEval::zero())));
+            table.push((z_start1, Ok(BiLegEval::zero())));
         }
         while table.len() <= k {
             let prev_idx = table.len() - 1;
             let (prev_z, prev_res) = table[prev_idx];
-            let next_y = dock_y + sign * (table.len() as f64) * step_m;
+            let next_y = y_start1 + sign_y * (table.len() as f64) * step_m;
             let next_z = dem.sample_elevation(side_x, next_y);
             let next_res = match prev_res {
                 Err(h) => Err(h),
                 Ok(acc) => {
-                    let prev_y = dock_y + sign * (prev_idx as f64) * step_m;
+                    let prev_y = y_start1 + sign_y * (prev_idx as f64) * step_m;
                     eval_one_step_both_dirs(
                         [side_x, prev_y],
                         prev_z,
@@ -4154,27 +4525,27 @@ impl DockTransitCache {
         }
 
         let (z_mid, pref_res) = table[k];
-        let y_mid = dock_y + sign * (k as f64) * step_m;
+        let y_mid = y_start1 + sign_y * (k as f64) * step_m;
         let res = match pref_res {
             Err(h) => Err(h),
             Ok(v_acc) => {
-                let base = l0.combine(v_acc);
-                if fabs(y_to - y_mid) <= 1e-9 {
-                    Ok(base)
+                let acc = base.combine(v_acc);
+                if fabs(y_end1 - y_mid) <= 1e-9 {
+                    Ok(acc)
                 } else {
                     eval_one_step_both_dirs(
                         [side_x, y_mid],
                         z_mid,
-                        [side_x, y_to],
-                        z2,
+                        [side_x, y_end1],
+                        z_end1,
                         robot,
                         dem,
                     )
-                    .map(|rem| base.combine(rem))
+                    .map(|rem| acc.combine(rem))
                 }
             }
         };
-        (z2, res)
+        (z_end1, res)
     }
 
     /// Evaluates BOTH `(dock -> row_pt, row_pt -> dock)` transits in a single fused along-leg
@@ -4193,6 +4564,14 @@ impl DockTransitCache {
         let crosses_field = (self.dock_xyz_m[1] < mid_y && row_pt[1] > mid_y)
             || (self.dock_xyz_m[1] > mid_y && row_pt[1] < mid_y);
 
+        let d_dock = checker
+            .signed_distance([self.dock_xyz_m[0], self.dock_xyz_m[1]])
+            .max(0.0);
+        let d_row = checker.signed_distance([row_pt[0], row_pt[1]]).max(0.0);
+        let transit_clear = (cfg.headland_clearance_m as f64)
+            .max(0.0)
+            .min(d_dock.min(d_row));
+
         let (cand_kinds, cand_count): ([u8; 3], usize) = if !crosses_field {
             ([0, 0, 0], 1)
         } else {
@@ -4209,6 +4588,7 @@ impl DockTransitCache {
         let mut best_from: Option<TransitCost> = None;
         let mut saw_hazard: Option<SegmentHazard> = None;
         let dem = cfg.dem.as_ref();
+        let r = self.r_min;
 
         for (idx, &kind) in cand_kinds[..cand_count].iter().enumerate() {
             if crosses_field && kind == 0 && best_to.is_some() && best_from.is_some() {
@@ -4223,16 +4603,73 @@ impl DockTransitCache {
                     break;
                 }
             }
-            let (buf, len) = build_transit_corners(
-                self.dock_xyz_m,
-                row_pt,
-                self.field_bbox,
-                self.margin,
-                kind,
-            );
+
+            let side_x = if kind == 1 {
+                self.west_x
+            } else if kind == 2 {
+                self.east_x
+            } else {
+                self.dock_xyz_m[0]
+            };
+
+            let (buf, len) = build_transit_corners(self.dock_xyz_m, row_pt, side_x, kind);
             let corners = &buf[..len];
-            if !checker.corners_inside(corners, 0.0) {
+            if !checker.corners_inside(corners, transit_clear) {
                 continue;
+            }
+
+            let l0 = if kind == 0 {
+                0.0
+            } else {
+                fabs(side_x - self.dock_xyz_m[0])
+            };
+            let l1 = if kind == 0 {
+                0.0
+            } else {
+                fabs(row_pt[1] - self.dock_xyz_m[1])
+            };
+            let l2 = if kind == 0 {
+                0.0
+            } else {
+                fabs(row_pt[0] - side_x)
+            };
+            let t1 = if kind != 0 && r > 1e-9 && l0 > 1e-6 {
+                r
+            } else {
+                0.0
+            };
+            let t2 = if kind != 0 && r > 1e-9 && l2 > 1e-6 {
+                r
+            } else {
+                0.0
+            };
+            if kind != 0 && (l1 < t1 + t2 - 1e-9 || (t1 > 0.0 && l0 < t1 - 1e-9) || (t2 > 0.0 && l2 < t2 - 1e-9)) {
+                continue;
+            }
+
+            // For non-rectangular polygons, verify filleted corridor arcs stay inside clearance.
+            if kind != 0 && checker.axis_rect().is_none() && (t1 > 0.0 || t2 > 0.0) {
+                let sign_y = if row_pt[1] >= self.dock_xyz_m[1] { 1.0 } else { -1.0 };
+                let sx0 = if side_x >= self.dock_xyz_m[0] { 1.0 } else { -1.0 };
+                let sx2 = if row_pt[0] >= side_x { 1.0 } else { -1.0 };
+                let mut arcs_ok = true;
+                if t1 > 0.0 {
+                    let cx1 = side_x - sx0 * t1;
+                    let cy1 = self.dock_xyz_m[1] + sign_y * t1;
+                    let phi0 = if sign_y > 0.0 { -FRAC_PI_2 } else { FRAC_PI_2 };
+                    let sweep = sx0 * sign_y * FRAC_PI_2;
+                    arcs_ok &= checker.arc_inside(cx1, cy1, t1, phi0, sweep, transit_clear);
+                }
+                if t2 > 0.0 && arcs_ok {
+                    let cx2 = side_x + sx2 * t2;
+                    let cy2 = row_pt[1] - sign_y * t2;
+                    let phi0 = if sx2 > 0.0 { PI } else { 0.0 };
+                    let sweep = -sx2 * sign_y * FRAC_PI_2;
+                    arcs_ok &= checker.arc_inside(cx2, cy2, t2, phi0, sweep, transit_clear);
+                }
+                if !arcs_ok {
+                    continue;
+                }
             }
 
             let eval_res = if kind == 0 || self.has_dem {
@@ -4244,9 +4681,47 @@ impl DockTransitCache {
                     )
                 } else {
                     let grid = dem.unwrap();
-                    let side_x = if kind == 1 { self.west_x } else { self.east_x };
-                    let (z2, pr) = self.get_or_eval_prefix(kind, row_pt[1], robot, grid);
-                    (pr, [side_x, row_pt[1]], z2)
+                    let sign_y = if row_pt[1] >= self.dock_xyz_m[1] {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    let sx2 = if row_pt[0] >= side_x { 1.0 } else { -1.0 };
+                    let y_end1 = row_pt[1] - sign_y * t2;
+                    let (z_end1, pr) =
+                        self.get_or_eval_prefix(kind, sign_y, t1, y_end1, robot, cfg, grid);
+                    let p2_out_x = side_x + sx2 * t2;
+                    let (pr_after_f2, z_p2_out) = if t2 > 1e-9 {
+                        let z_out = if fabs(row_pt[0] - p2_out_x) <= 1e-9 {
+                            row_pt[2]
+                        } else {
+                            grid.sample_elevation(p2_out_x, row_pt[1])
+                        };
+                        let combined = match pr {
+                            Err(h) => Err(h),
+                            Ok(acc) => {
+                                let n_arc = fillet_arc_steps(t2, cfg);
+                                eval_quarter_fillet_both_dirs_dem(
+                                    side_x,
+                                    row_pt[1],
+                                    sx2,
+                                    sign_y,
+                                    t2,
+                                    false,
+                                    n_arc,
+                                    z_end1,
+                                    z_out,
+                                    robot,
+                                    grid,
+                                )
+                                .map(|f2| acc.combine(f2))
+                            }
+                        };
+                        (combined, z_out)
+                    } else {
+                        (pr, z_end1)
+                    };
+                    (pr_after_f2, [p2_out_x, row_pt[1]], z_p2_out)
                 };
                 match pref_res {
                     Err(h) => Err(h),
@@ -4264,7 +4739,8 @@ impl DockTransitCache {
                         let scrub = if kind == 0 {
                             0.0
                         } else {
-                            let bend_ang = corners_bend_angle(corners);
+                            let bend_ang = (if l0 > 1e-6 { FRAC_PI_2 } else { 0.0 })
+                                + (if l2 > 1e-6 { FRAC_PI_2 } else { 0.0 });
                             headland_scrub_energy_wh(
                                 bend_ang,
                                 acc.max_long.max(acc.max_cross),
@@ -4275,14 +4751,22 @@ impl DockTransitCache {
                     }),
                 }
             } else {
-                eval_corner_path_both_dirs(
-                    corners,
-                    self.dock_xyz_m[2],
-                    row_pt[2],
+                eval_corridor_no_dem_both_dirs(
+                    self.dock_xyz_m,
+                    row_pt,
+                    side_x,
+                    t1,
+                    t2,
                     self.step_m,
                     robot,
                     cfg,
                 )
+            };
+
+            let max_curv = if kind != 0 && r > 1e-9 && (t1 > 0.0 || t2 > 0.0) {
+                1.0 / r
+            } else {
+                0.0
             };
 
             match eval_res {
@@ -4293,6 +4777,7 @@ impl DockTransitCache {
                         wh: acc.wh_fwd + scrub,
                         max_long: acc.max_long,
                         max_cross: acc.max_cross,
+                        max_curv,
                         corridor_kind: kind,
                     };
                     let from_cost = TransitCost {
@@ -4301,6 +4786,7 @@ impl DockTransitCache {
                         wh: acc.wh_rev + scrub,
                         max_long: acc.max_long,
                         max_cross: acc.max_cross,
+                        max_curv,
                         corridor_kind: kind,
                     };
                     if best_to.as_ref().is_none_or(|cur| to_cost.wh < cur.wh) {
@@ -4328,7 +4814,9 @@ impl DockTransitCache {
                 } else {
                     Err(PlanError::DockTransitInfeasible {
                         row_id: 0,
-                        reason: String::from("no headland transit stays inside headland boundary"),
+                        reason: String::from(
+                            "no headland transit stays inside headland clearance boundary",
+                        ),
                     })
                 }
             }
@@ -4336,53 +4824,197 @@ impl DockTransitCache {
     }
 }
 
+/// Builds canonical `dock -> row_pt` waypoints for a perimeter corridor using the EXACT same
+/// fillet arcs and `step_m` + remainder vertical partition evaluated by [`DockTransitCache`].
+#[allow(clippy::too_many_arguments)]
+fn build_corridor_waypoints_xy_z(
+    dock_xyz_m: [f64; 3],
+    row_pt: [f64; 3],
+    side_x: f64,
+    t1: f64,
+    t2: f64,
+    step_m: f64,
+    _robot: &RobotProfile,
+    cfg: &PlannerConfig,
+    dem: Option<&DemGrid>,
+) -> Vec<[f64; 3]> {
+    let mut out: Vec<[f64; 3]> = Vec::with_capacity(48);
+    let mut s_acc = 0.0_f64;
+    let dock_x = dock_xyz_m[0];
+    let dock_y = dock_xyz_m[1];
+    let row_x = row_pt[0];
+    let row_y = row_pt[1];
+    let sign_y = if row_y >= dock_y { 1.0 } else { -1.0 };
+    let sx0 = if side_x >= dock_x { 1.0 } else { -1.0 };
+    let sx2 = if row_x >= side_x { 1.0 } else { -1.0 };
+
+    out.push([dock_x, dock_y, 0.0]);
+    let mut last = [dock_x, dock_y];
+
+    let push_pt = |out: &mut Vec<[f64; 3]>, last: &mut [f64; 2], s_acc: &mut f64, p: [f64; 2]| {
+        let d = dist_2d(*last, p);
+        if d > 1e-9 {
+            *s_acc += d;
+            out.push([p[0], p[1], *s_acc]);
+            *last = p;
+        }
+    };
+
+    // 1. Trimmed Leg 0: `[dock_x, dock_y] -> [side_x - sx0 * t1, dock_y]`
+    let p1_in = [side_x - sx0 * t1, dock_y];
+    let d0 = dist_2d(last, p1_in);
+    if d0 > 1e-9 {
+        let n0 = (ceil(d0 / step_m) as usize).clamp(1, MAX_SAMPLES_PER_SEG);
+        let dx = (p1_in[0] - last[0]) / (n0 as f64);
+        let dy = (p1_in[1] - last[1]) / (n0 as f64);
+        let a = last;
+        for k in 1..=n0 {
+            let kf = k as f64;
+            push_pt(&mut out, &mut last, &mut s_acc, [a[0] + kf * dx, a[1] + kf * dy]);
+        }
+    }
+
+    // 2. Corner 1 fillet (if `t1 > 0`).
+    if t1 > 1e-9 {
+        let n_arc = fillet_arc_steps(t1, cfg);
+        let du = FRAC_PI_2 / (n_arc as f64);
+        for k in 1..=n_arc {
+            let u = (k as f64) * du;
+            let p = [
+                (side_x - sx0 * t1) + sx0 * t1 * sin(u),
+                (dock_y + sign_y * t1) - sign_y * t1 * cos(u),
+            ];
+            push_pt(&mut out, &mut last, &mut s_acc, p);
+        }
+    }
+
+    // 3. Vertical Leg 1: exact same `step_m` + remainder partition as `VertCorridorPrefix`!
+    let y_start1 = dock_y + sign_y * t1;
+    let y_end1 = row_y - sign_y * t2;
+    let abs_dy = fabs(y_end1 - y_start1);
+    if abs_dy > 1e-9 {
+        let steps_f = abs_dy / step_m;
+        if steps_f.is_finite() && (0.0..=(MAX_CORRIDOR_PREFIX_STEPS as f64)).contains(&steps_f) {
+            let k_steps = steps_f as usize;
+            for step_i in 1..=k_steps {
+                let y = y_start1 + sign_y * (step_i as f64) * step_m;
+                push_pt(&mut out, &mut last, &mut s_acc, [side_x, y]);
+            }
+            push_pt(&mut out, &mut last, &mut s_acc, [side_x, y_end1]);
+        } else {
+            let n1 = (ceil(abs_dy / step_m) as usize).clamp(1, MAX_SAMPLES_PER_SEG);
+            let dy = (y_end1 - y_start1) / (n1 as f64);
+            for k in 1..=n1 {
+                push_pt(
+                    &mut out,
+                    &mut last,
+                    &mut s_acc,
+                    [side_x, y_start1 + (k as f64) * dy],
+                );
+            }
+        }
+    }
+
+    // 4. Corner 2 fillet (if `t2 > 0`).
+    if t2 > 1e-9 {
+        let n_arc = fillet_arc_steps(t2, cfg);
+        let du = FRAC_PI_2 / (n_arc as f64);
+        for k in 1..=n_arc {
+            let u = (k as f64) * du;
+            let p = [
+                (side_x + sx2 * t2) - sx2 * t2 * cos(u),
+                (row_y - sign_y * t2) + sign_y * t2 * sin(u),
+            ];
+            push_pt(&mut out, &mut last, &mut s_acc, p);
+        }
+    }
+
+    // 5. Trimmed Leg 2: `[side_x + sx2 * t2, row_y] -> [row_x, row_y]`
+    let p2_out = [side_x + sx2 * t2, row_y];
+    let d2 = dist_2d(p2_out, [row_x, row_y]);
+    if d2 > 1e-9 {
+        let n2 = (ceil(d2 / step_m) as usize).clamp(1, MAX_SAMPLES_PER_SEG);
+        let dx = (row_x - p2_out[0]) / (n2 as f64);
+        let dy = (row_y - p2_out[1]) / (n2 as f64);
+        for k in 1..=n2 {
+            let kf = k as f64;
+            push_pt(
+                &mut out,
+                &mut last,
+                &mut s_acc,
+                [p2_out[0] + kf * dx, p2_out[1] + kf * dy],
+            );
+        }
+    }
+
+    fill_waypoint_z(&mut out, dock_xyz_m[2], row_pt[2], s_acc, dem);
+    out
+}
+
 /// Materializes 3D waypoints for a previously selected headland transit corridor (called only
-/// for emitted sortie dock transits).
+/// for emitted sortie dock transits). Always constructs the canonical `dock -> row_pt` path so
+/// evaluation and materialization share identical vertices, reversing when `to_dock == true`.
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 pub(crate) fn materialize_headland_transit(
-    p_from: [f64; 3],
-    p_to: [f64; 3],
+    dock_xyz_m: [f64; 3],
+    row_pt: [f64; 3],
     field_bbox: [f64; 4],
     corridor_kind: u8,
+    to_dock: bool,
     robot: &RobotProfile,
     cfg: &PlannerConfig,
 ) -> Vec<[f64; 3]> {
-    let margin = (robot.min_turn_radius_m as f64).max(1.5);
-    let (buf, len) = build_transit_corners(p_from, p_to, field_bbox, margin, corridor_kind);
+    let r = robot.min_turn_radius_m as f64;
+    let margin = r.max(1.5);
     let step_m = transit_step_m(cfg);
-    sample_corner_path(&buf[..len], p_from[2], p_to[2], step_m, cfg.dem.as_ref())
-}
+    let dem = cfg.dem.as_ref();
 
-#[inline(always)]
-fn sample_corner_path(
-    corners: &[[f64; 2]],
-    z_start: f64,
-    z_end: f64,
-    step_m: f64,
-    dem: Option<&DemGrid>,
-) -> Vec<[f64; 3]> {
-    let mut out: Vec<[f64; 3]> = Vec::with_capacity(32);
-    let mut s_acc = 0.0;
-    out.push([corners[0][0], corners[0][1], 0.0]);
+    let mut out = if corridor_kind == 0 {
+        let d = dist_2d([dock_xyz_m[0], dock_xyz_m[1]], [row_pt[0], row_pt[1]]);
+        let n = if d > 1e-9 && dem.is_some() {
+            (ceil(d / step_m) as usize).clamp(1, MAX_SAMPLES_PER_SEG)
+        } else {
+            1
+        };
+        let mut pts = Vec::with_capacity(n + 1);
+        pts.push([dock_xyz_m[0], dock_xyz_m[1], 0.0]);
+        if d > 1e-9 {
+            let dx = (row_pt[0] - dock_xyz_m[0]) / (n as f64);
+            let dy = (row_pt[1] - dock_xyz_m[1]) / (n as f64);
+            let ds = d / (n as f64);
+            for k in 1..=n {
+                let kf = k as f64;
+                pts.push([
+                    dock_xyz_m[0] + kf * dx,
+                    dock_xyz_m[1] + kf * dy,
+                    kf * ds,
+                ]);
+            }
+        }
+        fill_waypoint_z(&mut pts, dock_xyz_m[2], row_pt[2], d, dem);
+        pts
+    } else {
+        let side_x = corridor_side_x(dock_xyz_m[0], field_bbox, margin, r, corridor_kind);
+        let l0 = fabs(side_x - dock_xyz_m[0]);
+        let l2 = fabs(row_pt[0] - side_x);
+        let t1 = if r > 1e-9 && l0 > 1e-6 { r } else { 0.0 };
+        let t2 = if r > 1e-9 && l2 > 1e-6 { r } else { 0.0 };
+        build_corridor_waypoints_xy_z(
+            dock_xyz_m,
+            row_pt,
+            side_x,
+            t1,
+            t2,
+            step_m,
+            robot,
+            cfg,
+            dem,
+        )
+    };
 
-    for win in corners.windows(2) {
-        let a = win[0];
-        let b = win[1];
-        let d = dist_2d(a, b);
-        if d <= 1e-9 {
-            continue;
-        }
-        let n = (ceil(d / step_m) as usize).max(1);
-        let dx = (b[0] - a[0]) / (n as f64);
-        let dy = (b[1] - a[1]) / (n as f64);
-        let ds = d / (n as f64);
-        for k in 1..=n {
-            let kf = k as f64;
-            out.push([a[0] + kf * dx, a[1] + kf * dy, s_acc + kf * ds]);
-        }
-        s_acc += d;
+    if to_dock {
+        out.reverse();
     }
-
-    fill_waypoint_z(&mut out, z_start, z_end, s_acc, dem);
     out
 }

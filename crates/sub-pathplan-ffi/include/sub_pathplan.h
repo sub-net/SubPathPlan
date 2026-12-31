@@ -1,7 +1,8 @@
 /*
  * SubPathPlan C99 FFI header
  * Copyright (c) 2026 Sub-Net e.U. and SubPathPlan contributors
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: LicenseRef-MITNC-1.1
+ * License: MITNC-1.1 (MIT + No Capture; see LICENSE in repository root)
  */
 
 #ifndef SUB_PATHPLAN_H
@@ -34,6 +35,20 @@ extern "C" {
 /* Routing strategy identifiers for SubPlannerConfig.strategy. */
 #define SUB_PATHPLAN_STRATEGY_OPTIMIZED 0U
 #define SUB_PATHPLAN_STRATEGY_NAIVE_FISHTAIL 1U
+
+/*
+ * Global C99 pointer and memory preconditions:
+ * - Every non-NULL pointer passed to any sub_pathplan_* entry point must be
+ *   properly aligned for its pointee type; misaligned non-NULL pointers return
+ *   SUB_PATHPLAN_ERR_INVALID_ARG.
+ * - Input pointers must reference initialized, readable storage for the full
+ *   element/byte count; output pointers must reference writable storage.
+ * - Input and output pointers/buffers must be mutually disjoint (non-overlapping).
+ * - NUL-terminated JSON strings returned in `*out_json` are owned by the
+ *   library allocator. Callers must NOT alter their length or NUL termination
+ *   (e.g., do not write interior NUL bytes or overwrite the trailing NUL)
+ *   before releasing them with sub_pathplan_string_free().
+ */
 
 /* Opaque handle owning a planned multi-sortie field mission. */
 typedef struct SubMissionPlan SubMissionPlan;
@@ -81,16 +96,24 @@ typedef struct SubRowPolyline {
     uint8_t _reserved[3];
 } SubRowPolyline;
 
-/* Solver configuration for headland turns and routing optimization. */
+/*
+ * Solver configuration for headland turns and routing optimization.
+ * Zero-initialized optional step/order fields select the exact solver defaults:
+ * - turn_arc_max_step_rad: 0.0 = exact default (0.30 rad); else in (0.0, 1.0].
+ * - transit_sample_step_m: 0.0 = exact default; else in [0.25, 50.0].
+ * - max_seed_orders: 0 = evaluate all seed orders.
+ */
 typedef struct SubPlannerConfig {
     float turn_scrub_wh_per_rad;
     float turn_slope_factor;
     float reverse_penalty_factor;
     float headland_clearance_m;
     float arc_sample_step_m;
+    float turn_arc_max_step_rad;
+    float transit_sample_step_m;
     uint32_t max_local_search_iters;
+    uint32_t max_seed_orders;
     uint32_t strategy;
-    uint32_t _reserved;
 } SubPlannerConfig;
 
 /* Mission-level summary metrics extracted from a SubMissionPlan handle. */
@@ -123,7 +146,7 @@ typedef struct SubSortieSummary {
 } SubSortieSummary;
 
 /*
- * Return the static NUL-terminated library version string (e.g. "0.1.0").
+ * Return the static NUL-terminated library version string (e.g. "0.4.0").
  * Does not modify sub_pathplan_last_error() or sub_pathplan_last_error_code().
  */
 const char *sub_pathplan_version(void);
@@ -143,13 +166,17 @@ int32_t sub_pathplan_last_error_code(void);
 
 /*
  * Populate `*out_profile` with the default robot profile.
- * Returns SUB_PATHPLAN_OK or SUB_PATHPLAN_ERR_NULL_POINTER.
+ * Preconditions: `out_profile` must be non-NULL, aligned, and writable.
+ * Returns SUB_PATHPLAN_OK, SUB_PATHPLAN_ERR_NULL_POINTER, or
+ * SUB_PATHPLAN_ERR_INVALID_ARG.
  */
 int32_t sub_pathplan_robot_profile_default(SubRobotProfile *out_profile);
 
 /*
  * Populate `*out_config` with the default planner configuration.
- * Returns SUB_PATHPLAN_OK or SUB_PATHPLAN_ERR_NULL_POINTER.
+ * Preconditions: `out_config` must be non-NULL, aligned, and writable.
+ * Returns SUB_PATHPLAN_OK, SUB_PATHPLAN_ERR_NULL_POINTER, or
+ * SUB_PATHPLAN_ERR_INVALID_ARG.
  */
 int32_t sub_pathplan_config_default(SubPlannerConfig *out_config);
 
@@ -157,11 +184,15 @@ int32_t sub_pathplan_config_default(SubPlannerConfig *out_config);
  * Plan a battery-bounded multi-sortie field coverage mission.
  *
  * Preconditions:
+ * - All non-NULL pointers must be aligned for their pointee types and refer to
+ *   initialized readable (input) or writable (output) storage.
  * - `rows` must be readable for `row_count` entries (when `row_count > 0`),
- *   and each row's `waypoints` must be readable for `waypoint_count` entries.
+ *   and each row's `waypoints` must be aligned and readable for `waypoint_count`
+ *   entries.
  * - `headland_boundary` must be readable for `headland_count` entries
  *   (when `headland_count > 0`).
- * - `dock_xyz_m`, `robot`, and `out_plan` must be non-NULL.
+ * - `dock_xyz_m`, `robot`, and `out_plan` must be non-NULL, aligned, and
+ *   mutually disjoint from all input regions.
  * - `config` may be NULL to use default planner settings.
  *
  * On success, `*out_plan` receives an owned handle that must be released once
@@ -181,6 +212,7 @@ int32_t sub_pathplan_plan(
 
 /*
  * Query mission-level metrics from a planned SubMissionPlan handle.
+ * Preconditions: `plan` and `out_summary` must be non-NULL, aligned, and disjoint.
  * Returns SUB_PATHPLAN_OK or a negative SUB_PATHPLAN_ERR_* code.
  */
 int32_t sub_pathplan_plan_summary(
@@ -190,6 +222,7 @@ int32_t sub_pathplan_plan_summary(
 
 /*
  * Query per-sortie metrics for `sortie_index` (0 <= sortie_index < sortie_count).
+ * Preconditions: `plan` and `out_sortie` must be non-NULL, aligned, and disjoint.
  * Returns SUB_PATHPLAN_OK or a negative SUB_PATHPLAN_ERR_* code.
  */
 int32_t sub_pathplan_sortie_summary(
@@ -202,9 +235,13 @@ int32_t sub_pathplan_sortie_summary(
  * Serialize a SubMissionPlan handle into a newly allocated NUL-terminated
  * UTF-8 JSON string.
  *
+ * Preconditions: `plan` and `out_json` must be non-NULL and aligned; if
+ * `out_len` is non-NULL it must be aligned and disjoint from `out_json`.
+ *
  * On success, `*out_json` receives a heap-allocated NUL-terminated string that
- * must be freed via sub_pathplan_string_free(). If `out_len` is non-NULL,
- * `*out_len` receives the byte length excluding the trailing NUL byte.
+ * must be freed via sub_pathplan_string_free() without modifying its length or
+ * NUL terminator. If `out_len` is non-NULL, `*out_len` receives the byte length
+ * excluding the trailing NUL byte.
  */
 int32_t sub_pathplan_plan_to_json(
     const SubMissionPlan *plan,
@@ -217,8 +254,13 @@ int32_t sub_pathplan_plan_to_json(
  * cross-aisles), plan the mission, and serialize the resulting MissionPlan to
  * a newly allocated NUL-terminated UTF-8 JSON string.
  *
- * On success, `*out_json` must be released via sub_pathplan_string_free().
- * If `out_len` is non-NULL, `*out_len` receives the byte length excluding NUL.
+ * Preconditions: `input_json` must be readable for `input_len` bytes; `out_json`
+ * must be non-NULL, aligned, and disjoint from `input_json` and `out_len` (when
+ * non-NULL, `out_len` must also be aligned and disjoint from `input_json`).
+ *
+ * On success, `*out_json` must be released via sub_pathplan_string_free()
+ * without modifying its length or NUL terminator. If `out_len` is non-NULL,
+ * `*out_len` receives the byte length excluding NUL.
  */
 int32_t sub_pathplan_plan_json(
     const char *input_json,
@@ -235,8 +277,9 @@ void sub_pathplan_plan_free(SubMissionPlan *plan);
 
 /*
  * Release a NUL-terminated string returned by sub_pathplan_plan_to_json() or
- * sub_pathplan_plan_json(). Passing NULL is a safe no-op. Preserves
- * sub_pathplan_last_error().
+ * sub_pathplan_plan_json(). Passing NULL is a safe no-op. Callers must not
+ * have shortened or altered the string's NUL termination prior to freeing.
+ * Preserves sub_pathplan_last_error().
  */
 void sub_pathplan_string_free(char *ptr);
 

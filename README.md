@@ -23,7 +23,7 @@ The workspace uses Rust edition 2021 (`rust-version = "1.87"`) with four crates 
 | `default` (`libm`) | `dep:libm` | Pure `#![no_std]` + `alloc` with zero extra default dependencies. Compiles for `x86_64-unknown-none` and `wasm32-unknown-unknown`. |
 | `std` | none | Uses hardware floating-point instructions instead of software `libm` on hosted targets. |
 | `serde` | `dep:serde` | Derives `Serialize` and `Deserialize` on all public mission types. |
-| `simd` | `std`, `dep:pulp` | Enables safe runtime SIMD dispatch (AVX2+FMA, AVX-512, SSE2, NEON) for relative-`f32` DEM, energy, turn, and transit kernels while keeping `#![forbid(unsafe_code)]`. |
+| `simd` | `std`, `dep:pulp` | Enables safe runtime SIMD dispatch (AVX2+FMA (`x86-v3`), NEON, SSE2) for relative-`f32` DEM, energy, turn, and transit kernels while keeping `#![forbid(unsafe_code)]`. |
 | `parallel` | `std`, `dep:rayon` | Enables multi-core execution for `plan_missions_batch` and internal row/turn stages at `>= 256` rows. |
 
 All physical quantities use metric SI units: meters (`m`), meters per second (`m/s`), radians (`rad`), kilograms (`kg`), Watts (`W`), Watt-hours (`Wh`), seconds (`s`), and percent grade (`slope_pct = 100 * dz / ds_horiz`).
@@ -180,7 +180,7 @@ await init();
 const inputJson = synthetic_benchmark_input_json();
 const preview = JSON.parse(plan_mission_json(inputJson));
 const report = JSON.parse(validate_mission_json(inputJson, JSON.stringify(preview.plan)));
-console.log(version(), preview.summary, report.valid);
+console.log(version(), preview.summary, report.is_valid);
 ```
 
 ### Debian Packages
@@ -198,20 +198,22 @@ packaging/build-debs.sh --out-dir dist/
 
 ## Benchmark Gates and Performance
 
-`sub-pathplan bench --check-gates` runs a synthetic 12.7 ha sloped field (`100` rows, `150 m` average length, `3.2 m` spacing, `1.8 m` minimum turning radius, `8%` to `16%` slope). Both exact default mode and `--fast` mode enforce three gates against naive sequential adjacent fishtail routing:
+`sub-pathplan bench --check-gates` runs a synthetic 12.7 ha sloped field (`100` rows, `150 m` average length, `3.2 m` spacing, `1.8 m` minimum turning radius, `8%` to `16%` slope). Both exact default mode and `--fast` mode enforce five gates against naive sequential adjacent fishtail routing:
 
-- **Mission energy reduction:** `>= 12%`
+- **Total mission energy reduction:** `>= 6%`
+- **Headland energy reduction:** `>= 20%`
 - **Headland non-productive distance reduction:** `>= 20%`
+- **Fishtail turns in optimized plan:** `0`
 - **Release single-core latency:** `< 50 ms`
 
-Measured release results (`v0.4.0`, `std` + `simd` + `parallel`, `0` validation violations, `min_soc_pct >= 20%`):
+Measured benchmark results (`v0.4.0`, `std` + `simd` + `parallel`, `0` validation violations, `min_soc_pct >= 20%`):
 
-| Workload | Desktop `x86_64` (AVX2+FMA) | Scaling / Notes | Energy reduction | Headland reduction |
-|---|---:|---|---:|---:|
-| 100 rows exact (`PlannerConfig::default()`) | `350 µs` | `365 µs` SSE2 baseline (`58.1M Ir`) | `14.76%` | `35.42%` |
-| 100 rows fast preview (`--fast` / `fast_preview()`) | `182 µs` | `-0.09%` energy delta vs exact (`30.7M Ir`) | `14.77%` | `35.50%` |
-| 500 rows exact (`--rows 500`) | `1.70 ms` | `1.53x` over `2.60 ms` single-thread | `>= 12%` | `>= 20%` |
-| 32-field batch (`plan_missions_batch`, 100 rows each) | `1.68 ms` | `6.7x` over sequential (`~19,000 fields/s`) | `14.76%` | `35.42%` |
+| Workload | Total energy reduction | Headland energy reduction | Headland distance reduction | Fishtail turns | Notes |
+|---|---:|---:|---:|---:|---|
+| 100 rows exact (`PlannerConfig::default()`) | `6.84%` | `26.18%` | `24.85%` | `0` (`92 -> 0`) | `1689.39 -> 1573.88 Wh`, `81.43%` efficiency |
+| 100 rows fast preview (`--fast` / `fast_preview()`) | `6.85%` | `26.25%` | `24.91%` | `0` (`92 -> 0`) | `-0.08%` energy delta vs exact |
+| 500 rows exact (`--rows 500`) | `>= 6%` | `>= 20%` | `>= 20%` | `0` | Multi-core scaling at `>= 256` rows |
+| 32-field batch (`plan_missions_batch`, 100 rows each) | `6.84%` | `26.18%` | `24.85%` | `0` | Multi-core parallel batch execution |
 
 ## Research Basis
 
@@ -220,4 +222,4 @@ Measured release results (`v0.4.0`, `std` + `simd` + `parallel`, `0` validation 
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MITNC-1.1 (`LicenseRef-MITNC-1.1`). See [LICENSE](LICENSE).

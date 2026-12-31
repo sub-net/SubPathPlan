@@ -468,6 +468,12 @@ pub enum PlanWarning {
         row_id: u32,
         waypoint_index: usize,
     },
+    /// Emitted when an input row endpoint or dock lies closer to the headland boundary than
+    /// `PlannerConfig::headland_clearance_m`, clamping clearance locally to the endpoint inset.
+    HeadlandClearanceClamped {
+        requested_m: f32,
+        effective_m: f32,
+    },
 }
 
 /// Deterministic error returned when a mission cannot be safely planned.

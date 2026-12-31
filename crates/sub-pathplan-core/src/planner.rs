@@ -4,15 +4,19 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::f64::consts::PI;
 
-use crate::energy::{evaluate_polyline_both_dirs, soc_pct_after_energy};
+use crate::energy::{
+    evaluate_polyline_both_dirs, evaluate_segment_energy, headland_scrub_energy_wh,
+    soc_pct_after_energy,
+};
 use crate::geometry::{
     angle_diff, dist_2d, heading_2d, max_polyline_curvature, validate_headland_polygon,
     HeadlandChecker,
 };
 use crate::headland::{
     eval_antiparallel_dubins_batch8, materialize_headland_transit,
-    materialize_headland_turn_from_spec, plan_headland_turn_spec_checked, DockTransitCache,
-    TransitCost, TurnBatchItem, TurnEval, TurnSpec,
+    materialize_headland_turn_from_spec, plan_headland_turn_spec_checked,
+    skid_steer_pivot_max_cross_slope, DockTransitCache, TransitCost, TurnBatchItem, TurnEval,
+    TurnSpec,
 };
 use crate::math::{atan2, ceil, cos, fabs, hypot, sin, sqrt};
 use crate::types::{
@@ -32,8 +36,8 @@ type RawSorties = Vec<Vec<SortieItem>>;
 struct Task {
     row_id: u32,
     pass_index: u8,
-    wp_start: u32,
-    wp_len: u32,
+    wp_start: usize,
+    wp_len: usize,
     fwd_dist: f64,
     fwd_dur: f64,
     fwd_wh: f64,
@@ -196,16 +200,17 @@ impl Task {
 
     #[inline]
     fn waypoints<'a>(&self, row_wps: &'a [[f64; 3]]) -> &'a [[f64; 3]] {
-        let s = self.wp_start as usize;
-        &row_wps[s..s + self.wp_len as usize]
+        &row_wps[self.wp_start..self.wp_start + self.wp_len]
     }
 }
 
-/// Reusable scratch workspace for zero-allocation repeated calls to [`plan_mission_in`].
+/// Reusable scratch workspace for repeated calls to [`plan_mission_in`].
 ///
 /// Retains internal row-waypoint arenas, Prins Split DP buffers, headland-turn scratch, and
-/// generation-stamped local-search caches across calls. Consecutive calls of any field size,
-/// strategy, or config produce bit-identical results to fresh [`plan_mission`] calls.
+/// generation-stamped local-search caches across calls to minimize reallocations (the returned
+/// [`MissionPlan`] and transient candidate lists still allocate on the heap). Consecutive calls
+/// of any field size, strategy, or config produce bit-identical results to fresh [`plan_mission`]
+/// calls.
 #[derive(Default, Debug)]
 pub struct PlannerWorkspace {
     seen_ids: Vec<u32>,
@@ -224,12 +229,12 @@ pub struct PlannerWorkspace {
     ls_orig_order: Vec<usize>,
     exact_turns: Vec<PairTurns>,
     exact_dp_sc: Vec<f64>,
-    exact_parent: Vec<Option<(usize, u8)>>,
+    exact_parent: Vec<Option<(usize, u8, u8)>>,
     exact_pref_e: [Vec<f64>; 2],
     exact_pref_te: [Vec<f64>; 2],
     exact_pref_thd: [Vec<f64>; 2],
     exact_pref_bad: [Vec<u32>; 2],
-    exact_back_dir: Vec<[u8; 2]>,
+    exact_back_dir: Vec<[[(u8, u8); 2]; 2]>,
     turn_scratch_wps: Vec<[f64; 3]>,
     turn_scratch_rev: Vec<bool>,
     transit_cache: DockTransitCache,
@@ -243,7 +248,7 @@ impl PlannerWorkspace {
     }
 }
 
-fn validate_config(cfg: &PlannerConfig) -> Result<(), PlanError> {
+pub(crate) fn validate_config(cfg: &PlannerConfig) -> Result<(), PlanError> {
     let vals = [
         cfg.turn_scrub_wh_per_rad,
         cfg.turn_slope_factor,
@@ -273,9 +278,9 @@ fn validate_config(cfg: &PlannerConfig) -> Result<(), PlanError> {
             "headland_clearance_m must be non-negative",
         )));
     }
-    if cfg.arc_sample_step_m <= 0.0 {
+    if !(0.05..=20.0).contains(&cfg.arc_sample_step_m) {
         return Err(PlanError::InvalidInput(String::from(
-            "arc_sample_step_m must be positive",
+            "arc_sample_step_m must be in 0.05..=20.0 m",
         )));
     }
     if !(0.0..=1.0).contains(&cfg.turn_arc_max_step_rad) {
@@ -283,9 +288,9 @@ fn validate_config(cfg: &PlannerConfig) -> Result<(), PlanError> {
             "turn_arc_max_step_rad must be in 0..=1 rad (0 = default)",
         )));
     }
-    if !(0.0..=50.0).contains(&cfg.transit_sample_step_m) {
+    if cfg.transit_sample_step_m != 0.0 && !(0.25..=50.0).contains(&cfg.transit_sample_step_m) {
         return Err(PlanError::InvalidInput(String::from(
-            "transit_sample_step_m must be in 0..=50 m (0 = default)",
+            "transit_sample_step_m must be 0 (default) or in 0.25..=50.0 m",
         )));
     }
     if let Some(dem) = &cfg.dem {
@@ -353,14 +358,10 @@ fn validate_rows(
                 reason: String::from("row has zero horizontal length"),
             });
         }
-        let first = row.waypoints[0];
-        let last = row.waypoints[row.waypoints.len() - 1];
-        if checker.signed_distance([first[0], first[1]]) < -1e-6
-            || checker.signed_distance([last[0], last[1]]) < -1e-6
-        {
+        if !checker.polyline_inside(&row.waypoints, 0.0) {
             return Err(PlanError::InvalidRowGeometry {
                 row_id: row.row_id,
-                reason: String::from("row endpoints must lie inside headland boundary"),
+                reason: String::from("row waypoints must lie inside headland boundary"),
             });
         }
     }
@@ -379,7 +380,7 @@ fn prepare_waypoints_into(
     dem: Option<&DemGrid>,
     sample_z: bool,
     out: &mut Vec<[f64; 3]>,
-) -> (u32, u32) {
+) -> (usize, usize) {
     let start = out.len();
     out.reserve(raw.len());
     for &p in raw {
@@ -400,7 +401,7 @@ fn prepare_waypoints_into(
         }
         out.push([p[0], p[1], z]);
     }
-    (start as u32, (out.len() - start) as u32)
+    (start, out.len() - start)
 }
 
 fn compute_field_bbox(rows: &[RowPolyline]) -> [f64; 4] {
@@ -432,8 +433,8 @@ fn compute_field_bbox(rows: &[RowPolyline]) -> [f64; 4] {
 fn assemble_task(
     row_id: u32,
     pass_index: u8,
-    wp_start: u32,
-    wp_len: u32,
+    wp_start: usize,
+    wp_len: usize,
     wps: &[[f64; 3]],
     fwd_ev: crate::energy::PolylineEval,
     rev_ev: crate::energy::PolylineEval,
@@ -510,8 +511,8 @@ fn assemble_task(
 fn build_task_from_arena_slice(
     row_id: u32,
     pass_index: u8,
-    wp_start: u32,
-    wp_len: u32,
+    wp_start: usize,
+    wp_len: usize,
     row_wps: &[[f64; 3]],
     transit_cache: &mut DockTransitCache,
     checker: HeadlandChecker<'_>,
@@ -524,8 +525,7 @@ fn build_task_from_arena_slice(
             reason: String::from("row requires at least 2 distinct waypoints"),
         });
     }
-    let s = wp_start as usize;
-    let wps = &row_wps[s..s + wp_len as usize];
+    let wps = &row_wps[wp_start..wp_start + wp_len];
     let (fwd_ev, rev_ev) =
         evaluate_polyline_both_dirs(wps, robot.nominal_speed_m_s, cfg.dem.as_ref(), robot)
             .map_err(|(segment_index, hazard)| PlanError::HazardDetected {
@@ -864,26 +864,49 @@ fn evaluate_order_prins_fast(
             continue;
         }
         let t_first = &tasks[order[i]];
-        let mut sub_e = [
-            t_first.dock_to_entry_wh[0] + t_first.row_wh[0],
-            t_first.dock_to_entry_wh[1] + t_first.row_wh[1],
-        ];
-        let mut sub_hd = [t_first.dock_to_entry_dist[0], t_first.dock_to_entry_dist[1]];
+        // Track 2 nondominated labels per ending direction: `[0]` = min energy, `[1]` = min
+        // combined score `e + 1e-4 * hd` (preserves both feasibility and combined-objective optima).
+        let e0 = t_first.dock_to_entry_wh[0] + t_first.row_wh[0];
+        let e1 = t_first.dock_to_entry_wh[1] + t_first.row_wh[1];
+        let hd0 = t_first.dock_to_entry_dist[0];
+        let hd1 = t_first.dock_to_entry_dist[1];
+        let mut sub_e = [[e0, e0], [e1, e1]];
+        let mut sub_hd = [[hd0, hd0], [hd1, hd1]];
 
         for j in (i + 1)..=m {
             let t_last = &tasks[order[j - 1]];
             if j > i + 1 {
                 let mat = &adj_turns[j - 2];
-                let mut next_e = [f64::INFINITY; 2];
-                let mut next_hd = [f64::INFINITY; 2];
+                let mut next_e = [[f64::INFINITY; 2]; 2];
+                let mut next_hd = [[f64::INFINITY; 2]; 2];
+                let mut next_sc = [f64::INFINITY; 2];
                 for di_next in 0..2 {
                     let row_e = t_last.row_wh[di_next];
                     for di_prev in 0..2 {
                         let (turn_e, turn_d) = mat[di_prev][di_next];
-                        let cand_e = sub_e[di_prev] + turn_e + row_e;
-                        if cand_e < next_e[di_next] {
-                            next_e[di_next] = cand_e;
-                            next_hd[di_next] = sub_hd[di_prev] + turn_d;
+                        if !turn_e.is_finite() {
+                            continue;
+                        }
+                        for lbl in 0..2 {
+                            let pe = sub_e[di_prev][lbl];
+                            if !pe.is_finite() {
+                                continue;
+                            }
+                            let cand_e = pe + turn_e + row_e;
+                            let cand_hd = sub_hd[di_prev][lbl] + turn_d;
+                            let cand_sc = cand_e + 1e-4 * cand_hd;
+                            if cand_e < next_e[di_next][0]
+                                || (cand_e == next_e[di_next][0]
+                                    && cand_hd < next_hd[di_next][0])
+                            {
+                                next_e[di_next][0] = cand_e;
+                                next_hd[di_next][0] = cand_hd;
+                            }
+                            if cand_sc < next_sc[di_next] {
+                                next_sc[di_next] = cand_sc;
+                                next_e[di_next][1] = cand_e;
+                                next_hd[di_next][1] = cand_hd;
+                            }
                         }
                     }
                 }
@@ -893,16 +916,18 @@ fn evaluate_order_prins_fast(
 
             let mut any_feasible = false;
             for di in 0..2 {
-                if sub_e[di] <= usable_wh {
-                    any_feasible = true;
-                }
-                let sortie_e = sub_e[di] + t_last.exit_to_dock_wh[di];
-                if sortie_e <= usable_wh + 1e-6 {
-                    let cand_sc = dp_sc[i]
-                        + sortie_e
-                        + 1e-4 * (sub_hd[di] + t_last.exit_to_dock_dist[di]);
-                    if cand_sc < dp_sc[j] {
-                        dp_sc[j] = cand_sc;
+                for lbl in 0..2 {
+                    if sub_e[di][lbl] <= usable_wh {
+                        any_feasible = true;
+                    }
+                    let sortie_e = sub_e[di][lbl] + t_last.exit_to_dock_wh[di];
+                    if sortie_e <= usable_wh + 1e-6 {
+                        let cand_sc = dp_sc[i]
+                            + sortie_e
+                            + 1e-4 * (sub_hd[di][lbl] + t_last.exit_to_dock_dist[di]);
+                        if cand_sc < dp_sc[j] {
+                            dp_sc[j] = cand_sc;
+                        }
                     }
                 }
             }
@@ -974,97 +999,29 @@ fn estimate_skip_stride(
         spacings.sort_by(|a, b| a.total_cmp(b));
         spacings[spacings.len() / 2]
     };
-    (ceil((2.0 * r) / row_spacing.max(0.1)) as usize).max(1)
+    let raw_stride = ceil((2.0 * r) / row_spacing.max(0.1));
+    if !raw_stride.is_finite() || raw_stride >= m as f64 {
+        m.max(1)
+    } else {
+        (raw_stride as usize).clamp(1, m.max(1))
+    }
 }
 
 /// Builds deterministic candidate row orderings including local-block skip-row Boustrophedon,
-/// full-field skip-row Boustrophedon, and spatial sweep.
+/// full-field skip-row Boustrophedon, and spatial sweep. When `max_seed_orders > 0`, generates
+/// only up to the top `max_seed_orders` priority seeds without constructing discarded orders.
 fn build_candidate_orders(
     tasks: &[Task],
     spatial: &[usize],
     stride: usize,
+    max_seed_orders: u32,
 ) -> Vec<(u8, Vec<usize>)> {
     let m = tasks.len();
     if m <= 1 {
         return vec![(0, (0..m).collect())];
     }
 
-    let mut candidates: Vec<(u8, Vec<usize>)> = Vec::with_capacity(10);
-    candidates.push((1, spatial.to_vec()));
-
-    if stride > 1 {
-        if stride == 2 {
-            for (block_sz, prio) in [(8usize, 7u8), (12, 5), (16, 3)] {
-                let mut order = Vec::with_capacity(m);
-                let mut base = 0;
-                while base < m {
-                    let rem_n = m - base;
-                    if rem_n >= 6 {
-                        let b = if rem_n >= block_sz {
-                            block_sz
-                        } else if (rem_n & 1) == 0 {
-                            rem_n
-                        } else {
-                            rem_n - 1
-                        };
-                        let mut k = 0;
-                        while k + 6 <= b {
-                            order.push(spatial[base + k]);
-                            k += 2;
-                        }
-                        order.push(spatial[base + b - 3]);
-                        order.push(spatial[base + b - 1]);
-                        order.push(spatial[base + b - 4]);
-                        order.push(spatial[base + b - 2]);
-                        let mut back = b - 5;
-                        loop {
-                            order.push(spatial[base + back]);
-                            if back <= 1 {
-                                break;
-                            }
-                            back -= 2;
-                        }
-                        base += b;
-                    } else {
-                        for rem in 0..stride {
-                            let mut k = rem;
-                            while k < rem_n {
-                                order.push(spatial[base + k]);
-                                k += stride;
-                            }
-                        }
-                        base = m;
-                    }
-                }
-                candidates.push((prio, order.clone()));
-                let mut rev_order = order;
-                rev_order.reverse();
-                candidates.push((prio + 1, rev_order));
-            }
-        } else {
-            for (mult, prio) in [(3usize, 5u8), (6, 3)] {
-                let block_sz = (mult * stride).max(2 * stride + 2);
-                let mut order = Vec::with_capacity(m);
-                let mut base = 0;
-                while base < m {
-                    let end = (base + block_sz).min(m);
-                    let len = end - base;
-                    for rem in 0..stride {
-                        let mut k = rem;
-                        while k < len {
-                            order.push(spatial[base + k]);
-                            k += stride;
-                        }
-                    }
-                    base = end;
-                }
-                candidates.push((prio, order.clone()));
-                let mut rev_order = order;
-                rev_order.reverse();
-                candidates.push((prio + 1, rev_order));
-            }
-        }
-
+    let make_full_skip = || {
         let mut full_skip = Vec::with_capacity(m);
         for rem in 0..stride {
             let mut k = rem;
@@ -1073,7 +1030,154 @@ fn build_candidate_orders(
                 k += stride;
             }
         }
-        candidates.push((0, full_skip));
+        full_skip
+    };
+
+    let make_block_s2 = |block_sz: usize| {
+        let mut order = Vec::with_capacity(m);
+        let mut base = 0;
+        while base < m {
+            let rem_n = m - base;
+            if rem_n >= 6 {
+                let b = if rem_n >= block_sz {
+                    block_sz
+                } else if (rem_n & 1) == 0 {
+                    rem_n
+                } else {
+                    rem_n - 1
+                };
+                let mut k = 0;
+                while k + 6 <= b {
+                    order.push(spatial[base + k]);
+                    k += 2;
+                }
+                order.push(spatial[base + b - 3]);
+                order.push(spatial[base + b - 1]);
+                order.push(spatial[base + b - 4]);
+                order.push(spatial[base + b - 2]);
+                let mut back = b - 5;
+                loop {
+                    order.push(spatial[base + back]);
+                    if back <= 1 {
+                        break;
+                    }
+                    back -= 2;
+                }
+                base += b;
+            } else {
+                for rem in 0..stride {
+                    let mut k = rem;
+                    while k < rem_n {
+                        order.push(spatial[base + k]);
+                        k += stride;
+                    }
+                }
+                base = m;
+            }
+        }
+        order
+    };
+
+    let make_block_sn = |mult: usize| {
+        let block_sz = (mult * stride).max(2 * stride + 2);
+        let mut order = Vec::with_capacity(m);
+        let mut base = 0;
+        while base < m {
+            let end = (base + block_sz).min(m);
+            let len = end - base;
+            for rem in 0..stride {
+                let mut k = rem;
+                while k < len {
+                    order.push(spatial[base + k]);
+                    k += stride;
+                }
+            }
+            base = end;
+        }
+        order
+    };
+
+    let cap = if max_seed_orders > 0 {
+        (max_seed_orders as usize).min(10)
+    } else {
+        10
+    };
+    let mut candidates: Vec<(u8, Vec<usize>)> = Vec::with_capacity(cap);
+
+    if max_seed_orders > 0 {
+        let limit = max_seed_orders as usize;
+        if stride > 1 {
+            candidates.push((0, make_full_skip()));
+            if candidates.len() >= limit {
+                return candidates;
+            }
+        }
+        candidates.push((1, spatial.to_vec()));
+        if candidates.len() >= limit {
+            return candidates;
+        }
+        let mut rev_spatial = spatial.to_vec();
+        rev_spatial.reverse();
+        candidates.push((2, rev_spatial));
+        if candidates.len() >= limit || stride <= 1 {
+            return candidates;
+        }
+        if stride == 2 {
+            for (block_sz, prio) in [(16usize, 3u8), (12, 5), (8, 7)] {
+                let order = make_block_s2(block_sz);
+                if candidates.len() + 1 == limit {
+                    candidates.push((prio, order));
+                    return candidates;
+                }
+                candidates.push((prio, order.clone()));
+                let mut rev_order = order;
+                rev_order.reverse();
+                candidates.push((prio + 1, rev_order));
+                if candidates.len() >= limit {
+                    return candidates;
+                }
+            }
+        } else {
+            for (mult, prio) in [(6usize, 3u8), (3, 5)] {
+                let order = make_block_sn(mult);
+                if candidates.len() + 1 == limit {
+                    candidates.push((prio, order));
+                    return candidates;
+                }
+                candidates.push((prio, order.clone()));
+                let mut rev_order = order;
+                rev_order.reverse();
+                candidates.push((prio + 1, rev_order));
+                if candidates.len() >= limit {
+                    return candidates;
+                }
+            }
+        }
+        return candidates;
+    }
+
+    candidates.push((1, spatial.to_vec()));
+
+    if stride > 1 {
+        if stride == 2 {
+            for (block_sz, prio) in [(8usize, 7u8), (12, 5), (16, 3)] {
+                let order = make_block_s2(block_sz);
+                candidates.push((prio, order.clone()));
+                let mut rev_order = order;
+                rev_order.reverse();
+                candidates.push((prio + 1, rev_order));
+            }
+        } else {
+            for (mult, prio) in [(3usize, 5u8), (6, 3)] {
+                let order = make_block_sn(mult);
+                candidates.push((prio, order.clone()));
+                let mut rev_order = order;
+                rev_order.reverse();
+                candidates.push((prio + 1, rev_order));
+            }
+        }
+
+        candidates.push((0, make_full_skip()));
     }
 
     let mut rev_spatial = spatial.to_vec();
@@ -1099,6 +1203,7 @@ struct LsEdgeMemo<'a> {
 impl LsEdgeMemo<'_> {
     #[inline(always)]
     fn cost(&mut self, a_idx: usize, da: u8, b_idx: usize, db: u8) -> f64 {
+        const MAX_PROBE: usize = 16;
         if !self.memo_on {
             let (e, hd) = estimate_turn_cost_fast(
                 &self.tasks[a_idx],
@@ -1111,7 +1216,7 @@ impl LsEdgeMemo<'_> {
         }
         let key = ((a_idx as u32) << 17) | ((b_idx as u32) << 2) | ((da as u32) << 1) | db as u32;
         let mut slot = (key.wrapping_mul(0x9E37_79B1) as usize) & self.mask;
-        loop {
+        for _ in 0..MAX_PROBE {
             if self.gen_buf[slot] == self.gen {
                 if self.key[slot] == key {
                     return self.val[slot];
@@ -1132,7 +1237,54 @@ impl LsEdgeMemo<'_> {
             }
             slot = (slot + 1) & self.mask;
         }
+        // Probe window saturated: compute uncached without spinning.
+        let (e, hd) = estimate_turn_cost_fast(
+            &self.tasks[a_idx],
+            da as usize,
+            &self.tasks[b_idx],
+            db as usize,
+            self.tp,
+        );
+        e + 1e-3 * hd
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_ls_edge_memo_bounded_probe_when_full() -> bool {
+    let ct = CompactTask {
+        entry_xy: [[0.0, 0.0], [0.0, 10.0]],
+        exit_xy: [[0.0, 10.0], [0.0, 0.0]],
+        entry_z: [0.0, 0.0],
+        exit_z: [0.0, 0.0],
+        entry_dir: [[0.0, 1.0], [0.0, -1.0]],
+        exit_dir: [[0.0, 1.0], [0.0, -1.0]],
+        row_wh: [1.0, 1.0],
+        dock_to_entry_wh: [0.5, 0.5],
+        dock_to_entry_dist: [5.0, 5.0],
+        exit_to_dock_wh: [0.5, 0.5],
+        exit_to_dock_dist: [5.0, 5.0],
+    };
+    let tasks = [ct; 4];
+    let robot = RobotProfile::default();
+    let cfg = PlannerConfig::default();
+    let tp = FastTurnParams::new(&robot, &cfg);
+    // Deliberately fill every slot in the active generation with sentinel keys so a lookup misses.
+    let mut key = [u32::MAX; 8];
+    let mut gen_buf = [1u32; 8];
+    let mut val = [0.0_f64; 8];
+    let mut memo = LsEdgeMemo {
+        tasks: &tasks,
+        tp: &tp,
+        memo_on: true,
+        gen: 1,
+        mask: 7,
+        key: &mut key,
+        gen_buf: &mut gen_buf,
+        val: &mut val,
+    };
+    let v = memo.cost(0, 0, 1, 1);
+    let (e, hd) = estimate_turn_cost_fast(&tasks[0], 0, &tasks[1], 1, &tp);
+    v.is_finite() && fabs(v - (e + 1e-3 * hd)) < 1e-12
 }
 
 /// Refines a row ordering with fast O(1)-delta 2-Opt and Or-Opt on the giant tour operating on
@@ -1360,10 +1512,13 @@ fn refine_order_local_search(
                     }
                 }
                 if best_dest != i {
-                    let elem_o = order.remove(i);
-                    let elem_d = dirs.remove(i);
-                    order.insert(best_dest, elem_o);
-                    dirs.insert(best_dest, elem_d);
+                    if best_dest > i {
+                        order[i..=best_dest].rotate_left(1);
+                        dirs[i..=best_dest].rotate_left(1);
+                    } else {
+                        order[best_dest..=i].rotate_right(1);
+                        dirs[best_dest..=i].rotate_right(1);
+                    }
                     let lo_u = i.min(best_dest).saturating_sub(1);
                     let hi_u = (i.max(best_dest) + 1).min(m - 1);
                     for u in lo_u..hi_u {
@@ -1969,7 +2124,7 @@ fn solve_exact_prins_split(
                     };
                     if best < dp_sc[j] {
                         dp_sc[j] = best;
-                        parent[j] = Some((i, end_d));
+                        parent[j] = Some((i, end_d, 0));
                     }
                 }
             }
@@ -2015,7 +2170,7 @@ fn solve_exact_prins_split(
                     };
                     if best < dp_sc[j] {
                         dp_sc[j] = best;
-                        parent[j] = Some((i, end_d));
+                        parent[j] = Some((i, end_d, 0));
                     }
                 }
             }
@@ -2028,30 +2183,47 @@ fn solve_exact_prins_split(
                 continue;
             }
             let t_first = &tasks[order[i]];
-            let mut sub_e = [
-                t_first.dock_to_entry[0].wh + t_first.fwd_wh,
-                t_first.dock_to_entry[1].wh + t_first.rev_wh,
-            ];
-            let mut sub_hd = [t_first.dock_to_entry[0].dist, t_first.dock_to_entry[1].dist];
+            let e0 = t_first.dock_to_entry[0].wh + t_first.fwd_wh;
+            let e1 = t_first.dock_to_entry[1].wh + t_first.rev_wh;
+            let hd0 = t_first.dock_to_entry[0].dist;
+            let hd1 = t_first.dock_to_entry[1].dist;
+            let mut sub_e = [[e0, e0], [e1, e1]];
+            let mut sub_hd = [[hd0, hd0], [hd1, hd1]];
 
             for j in (i + 1)..=m {
                 let t_last = &tasks[order[j - 1]];
                 if j > i + 1 {
-                    let mut next_e = [f64::INFINITY; 2];
-                    let mut next_hd = [f64::INFINITY; 2];
+                    let mut next_e = [[f64::INFINITY; 2]; 2];
+                    let mut next_hd = [[f64::INFINITY; 2]; 2];
+                    let mut next_sc = [f64::INFINITY; 2];
                     let pair_turns = &turns[j - 2];
 
                     for (di_next, &d_next) in dirs.iter().enumerate() {
                         let row_e = t_last.row_wh(d_next);
                         for di_prev in 0..2 {
-                            if !sub_e[di_prev].is_finite() {
-                                continue;
-                            }
                             if let Some((ref turn, _)) = pair_turns[di_prev][di_next] {
-                                let cand_e = sub_e[di_prev] + (turn.energy_wh as f64) + row_e;
-                                if cand_e < next_e[di_next] {
-                                    next_e[di_next] = cand_e;
-                                    next_hd[di_next] = sub_hd[di_prev] + (turn.distance_m as f64);
+                                let te = turn.energy_wh as f64;
+                                let td = turn.distance_m as f64;
+                                for lbl in 0..2 {
+                                    let pe = sub_e[di_prev][lbl];
+                                    if !pe.is_finite() {
+                                        continue;
+                                    }
+                                    let cand_e = pe + te + row_e;
+                                    let cand_hd = sub_hd[di_prev][lbl] + td;
+                                    let cand_sc = cand_e + 1e-4 * cand_hd;
+                                    if cand_e < next_e[di_next][0]
+                                        || (cand_e == next_e[di_next][0]
+                                            && cand_hd < next_hd[di_next][0])
+                                    {
+                                        next_e[di_next][0] = cand_e;
+                                        next_hd[di_next][0] = cand_hd;
+                                    }
+                                    if cand_sc < next_sc[di_next] {
+                                        next_sc[di_next] = cand_sc;
+                                        next_e[di_next][1] = cand_e;
+                                        next_hd[di_next][1] = cand_hd;
+                                    }
                                 }
                             }
                         }
@@ -2062,17 +2234,19 @@ fn solve_exact_prins_split(
 
                 let mut any_under = false;
                 for di in 0..2 {
-                    if sub_e[di] <= usable_wh {
-                        any_under = true;
-                    }
-                    let sortie_e = sub_e[di] + t_last.exit_to_dock[di].wh;
-                    if sortie_e <= usable_wh + 1e-6 {
-                        let cand_sc = dp_sc[i]
-                            + sortie_e
-                            + 1e-4 * (sub_hd[di] + t_last.exit_to_dock[di].dist);
-                        if cand_sc < dp_sc[j] {
-                            dp_sc[j] = cand_sc;
-                            parent[j] = Some((i, di as u8));
+                    for lbl in 0..2 {
+                        if sub_e[di][lbl] <= usable_wh {
+                            any_under = true;
+                        }
+                        let sortie_e = sub_e[di][lbl] + t_last.exit_to_dock[di].wh;
+                        if sortie_e <= usable_wh + 1e-6 {
+                            let cand_sc = dp_sc[i]
+                                + sortie_e
+                                + 1e-4 * (sub_hd[di][lbl] + t_last.exit_to_dock[di].dist);
+                            if cand_sc < dp_sc[j] {
+                                dp_sc[j] = cand_sc;
+                                parent[j] = Some((i, di as u8, lbl as u8));
+                            }
                         }
                     }
                 }
@@ -2109,7 +2283,7 @@ fn solve_exact_prins_split(
     let back_dir = &mut ws.exact_back_dir;
     let mut cur = m;
     while cur > 0 {
-        let (prev, end_di) = ws.exact_parent[cur].ok_or_else(|| {
+        let (prev, end_di, end_lbl) = ws.exact_parent[cur].ok_or_else(|| {
             PlanError::InvalidInput(String::from("internal Prins Split reconstruction error"))
         })?;
         let slen = cur - prev;
@@ -2122,40 +2296,65 @@ fn solve_exact_prins_split(
             }
         } else {
             let t_first = &tasks[order[prev]];
-            let mut sub_e = [
-                t_first.dock_to_entry[0].wh + t_first.fwd_wh,
-                t_first.dock_to_entry[1].wh + t_first.rev_wh,
-            ];
+            let e0 = t_first.dock_to_entry[0].wh + t_first.fwd_wh;
+            let e1 = t_first.dock_to_entry[1].wh + t_first.rev_wh;
+            let hd0 = t_first.dock_to_entry[0].dist;
+            let hd1 = t_first.dock_to_entry[1].dist;
+            let mut sub_e = [[e0, e0], [e1, e1]];
+            let mut sub_hd = [[hd0, hd0], [hd1, hd1]];
             back_dir.clear();
-            back_dir.push([0, 0]);
+            back_dir.push([[(0, 0); 2]; 2]);
             for offset in 1..slen {
                 let u = prev + offset;
                 let t_cur = &tasks[order[u]];
                 let pair_turns = &turns[u - 1];
-                let mut next_e = [f64::INFINITY; 2];
-                let mut step_back = [0u8; 2];
+                let mut next_e = [[f64::INFINITY; 2]; 2];
+                let mut next_hd = [[f64::INFINITY; 2]; 2];
+                let mut next_sc = [f64::INFINITY; 2];
+                let mut step_back = [[(0u8, 0u8); 2]; 2];
                 for (di_next, &d_next) in dirs.iter().enumerate() {
                     let row_e = t_cur.row_wh(d_next);
                     for di_prev in 0..2 {
-                        if !sub_e[di_prev].is_finite() {
-                            continue;
-                        }
                         if let Some((ref turn, _)) = pair_turns[di_prev][di_next] {
-                            let cand_e = sub_e[di_prev] + (turn.energy_wh as f64) + row_e;
-                            if cand_e < next_e[di_next] {
-                                next_e[di_next] = cand_e;
-                                step_back[di_next] = di_prev as u8;
+                            let te = turn.energy_wh as f64;
+                            let td = turn.distance_m as f64;
+                            for lbl in 0..2 {
+                                let pe = sub_e[di_prev][lbl];
+                                if !pe.is_finite() {
+                                    continue;
+                                }
+                                let cand_e = pe + te + row_e;
+                                let cand_hd = sub_hd[di_prev][lbl] + td;
+                                let cand_sc = cand_e + 1e-4 * cand_hd;
+                                if cand_e < next_e[di_next][0]
+                                    || (cand_e == next_e[di_next][0]
+                                        && cand_hd < next_hd[di_next][0])
+                                {
+                                    next_e[di_next][0] = cand_e;
+                                    next_hd[di_next][0] = cand_hd;
+                                    step_back[di_next][0] = (di_prev as u8, lbl as u8);
+                                }
+                                if cand_sc < next_sc[di_next] {
+                                    next_sc[di_next] = cand_sc;
+                                    next_e[di_next][1] = cand_e;
+                                    next_hd[di_next][1] = cand_hd;
+                                    step_back[di_next][1] = (di_prev as u8, lbl as u8);
+                                }
                             }
                         }
                     }
                 }
                 sub_e = next_e;
+                sub_hd = next_hd;
                 back_dir.push(step_back);
             }
             let mut cur_d = end_di as usize;
+            let mut cur_l = end_lbl as usize;
             for k in (0..slen).rev() {
                 chosen_dirs[k] = dirs[cur_d];
-                cur_d = back_dir[k][cur_d] as usize;
+                let (pd, pl) = back_dir[k][cur_d][cur_l];
+                cur_d = pd as usize;
+                cur_l = pl as usize;
             }
         }
 
@@ -2314,6 +2513,7 @@ fn materialize_one_sortie(
         first_entry_pt,
         field_bbox,
         tr_from.corridor_kind,
+        false,
         robot,
         cfg,
     );
@@ -2337,7 +2537,7 @@ fn materialize_one_sortie(
         energy_wh: tr_from.wh as f32,
         max_long_slope_pct: tr_from.max_long as f32,
         max_cross_slope_pct: tr_from.max_cross as f32,
-        max_curvature_inv_m: 0.0,
+        max_curvature_inv_m: tr_from.max_curv as f32,
         start_soc_pct: start_soc,
         end_soc_pct: end_soc,
     });
@@ -2467,10 +2667,11 @@ fn materialize_one_sortie(
         RowDirection::Reverse => last_wps[0],
     };
     let to_wps = materialize_headland_transit(
-        last_exit_pt,
         dock_xyz_m,
+        last_exit_pt,
         field_bbox,
         tr_to.corridor_kind,
+        true,
         robot,
         cfg,
     );
@@ -2494,7 +2695,7 @@ fn materialize_one_sortie(
         energy_wh: tr_to.wh as f32,
         max_long_slope_pct: tr_to.max_long as f32,
         max_cross_slope_pct: tr_to.max_cross as f32,
-        max_curvature_inv_m: 0.0,
+        max_curvature_inv_m: tr_to.max_curv as f32,
         start_soc_pct: ret_start_soc,
         end_soc_pct: ret_end_soc,
     });
@@ -2696,12 +2897,14 @@ fn materialize_mission_plan(
 }
 
 /// Handles a single row that exceeded battery capacity by splitting at configured cross-aisles.
+/// Remaps raw input waypoint indices through the exact `prepare_waypoints_into` deduplication
+/// mapping so consecutive duplicate input vertices never shift an authorized split index.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn split_row_at_cross_aisles(
     row: &RowPolyline,
-    wp_start: u32,
-    wp_len: u32,
+    wp_start: usize,
+    wp_len: usize,
     min_req: f64,
     transit_cache: &mut DockTransitCache,
     checker: HeadlandChecker<'_>,
@@ -2712,36 +2915,65 @@ fn split_row_at_cross_aisles(
     tasks: &mut Vec<Task>,
     warnings: &mut Vec<PlanWarning>,
 ) -> Result<(), PlanError> {
-    let base_len = wp_len as usize;
-    let mut split_indices: Vec<usize> = cfg
+    let dem = cfg.dem.as_ref();
+    let mut raw_to_dedup: Vec<usize> = Vec::with_capacity(row.waypoints.len());
+    let mut prev_kept: Option<[f64; 3]> = None;
+    let mut cur_dedup = 0usize;
+    for &p in &row.waypoints {
+        let z = if cfg.sample_z_from_dem {
+            if let Some(grid) = dem {
+                grid.sample_elevation(p[0], p[1])
+            } else {
+                p[2]
+            }
+        } else {
+            p[2]
+        };
+        if let Some(prev) = prev_kept {
+            if dist_2d([prev[0], prev[1]], [p[0], p[1]]) <= 1e-9 && fabs(prev[2] - z) <= 1e-9 {
+                raw_to_dedup.push(cur_dedup);
+                continue;
+            }
+            cur_dedup += 1;
+        }
+        prev_kept = Some([p[0], p[1], z]);
+        raw_to_dedup.push(cur_dedup);
+    }
+
+    let mut split_pairs: Vec<(usize, usize)> = cfg
         .cross_aisles
         .iter()
-        .filter(|ca| {
-            ca.row_id == row.row_id && ca.waypoint_index > 0 && ca.waypoint_index + 1 < base_len
+        .filter(|ca| ca.row_id == row.row_id && ca.waypoint_index < raw_to_dedup.len())
+        .filter_map(|ca| {
+            let mapped = raw_to_dedup[ca.waypoint_index];
+            if mapped > 0 && mapped + 1 < wp_len {
+                Some((mapped, ca.waypoint_index))
+            } else {
+                None
+            }
         })
-        .map(|ca| ca.waypoint_index)
         .collect();
-    split_indices.sort_unstable();
-    split_indices.dedup();
-    if split_indices.is_empty() {
+    split_pairs.sort_unstable_by_key(|&(mapped, _)| mapped);
+    split_pairs.dedup_by_key(|p| p.0);
+    if split_pairs.is_empty() {
         return Err(PlanError::RowExceedsBattery {
             row_id: row.row_id,
             required_wh: min_req as f32,
             usable_wh: usable_wh as f32,
         });
     }
-    let mut part_tasks: Vec<Task> = Vec::with_capacity(split_indices.len() + 1);
+    let mut part_tasks: Vec<Task> = Vec::with_capacity(split_pairs.len() + 1);
     let mut start = 0usize;
-    for &idx in &split_indices {
+    for &(mapped_idx, orig_idx) in &split_pairs {
         warnings.push(PlanWarning::RowSplitAtCrossAisle {
             row_id: row.row_id,
-            waypoint_index: idx,
+            waypoint_index: orig_idx,
         });
         let task = build_task_from_arena_slice(
             row.row_id,
             1,
-            wp_start + start as u32,
-            (idx - start + 1) as u32,
+            wp_start + start,
+            mapped_idx - start + 1,
             row_wps,
             transit_cache,
             checker,
@@ -2759,13 +2991,13 @@ fn split_row_at_cross_aisles(
             });
         }
         part_tasks.push(task);
-        start = idx;
+        start = mapped_idx;
     }
     let last_task = build_task_from_arena_slice(
         row.row_id,
         1,
-        wp_start + start as u32,
-        (base_len - start) as u32,
+        wp_start + start,
+        wp_len - start,
         row_wps,
         transit_cache,
         checker,
@@ -2818,7 +3050,7 @@ fn build_rows_chunk_into(
                 reason: String::from("row requires at least 2 distinct waypoints"),
             });
         }
-        let slice = &row_wps[ws as usize..(ws + wl) as usize];
+        let slice = &row_wps[ws..ws + wl];
         let (fe, re) =
             evaluate_polyline_both_dirs(slice, robot.nominal_speed_m_s, dem, robot).map_err(
                 |(segment_index, hazard)| PlanError::HazardDetected {
@@ -2842,6 +3074,7 @@ fn build_rows_chunk_into(
                 wh: 0.0,
                 max_long: 0.0,
                 max_cross: 0.0,
+                max_curv: 0.0,
                 corridor_kind: 0,
             },
             TransitCost {
@@ -2850,6 +3083,7 @@ fn build_rows_chunk_into(
                 wh: 0.0,
                 max_long: 0.0,
                 max_cross: 0.0,
+                max_curv: 0.0,
                 corridor_kind: 0,
             },
         ); 2];
@@ -3036,8 +3270,8 @@ pub fn plan_mission(
     plan_mission_in(rows, headland_boundary, dock_xyz_m, robot, cfg, &mut ws)
 }
 
-/// Plans a battery-bounded multi-sortie field coverage mission reusing internal scratch buffers
-/// in `ws` (zero internal reallocations across consecutive calls of comparable or smaller size).
+/// Plans a battery-bounded multi-sortie field coverage mission reusing internal scratch arenas
+/// and caches in `ws` across consecutive calls to minimize allocations.
 ///
 /// Produces bit-identical output to [`plan_mission`] with no state carried over between calls.
 pub fn plan_mission_in(
@@ -3103,6 +3337,24 @@ pub(crate) fn plan_mission_in_with(
     let field_bbox = compute_field_bbox(rows);
     let usable_wh = robot.usable_battery_wh() as f64;
     let mut warnings: Vec<PlanWarning> = Vec::new();
+    if cfg.headland_clearance_m > 0.0 {
+        let mut min_inset = checker
+            .signed_distance([dock_xyz_m[0], dock_xyz_m[1]])
+            .max(0.0);
+        for row in rows {
+            if let (Some(first), Some(last)) = (row.waypoints.first(), row.waypoints.last()) {
+                min_inset = min_inset
+                    .min(checker.signed_distance([first[0], first[1]]).max(0.0))
+                    .min(checker.signed_distance([last[0], last[1]]).max(0.0));
+            }
+        }
+        if min_inset + 1e-6 < cfg.headland_clearance_m as f64 {
+            warnings.push(PlanWarning::HeadlandClearanceClamped {
+                requested_m: cfg.headland_clearance_m,
+                effective_m: min_inset as f32,
+            });
+        }
+    }
     ws.row_wps.clear();
     ws.tasks.clear();
     ws.tasks.reserve(rows.len());
@@ -3151,7 +3403,7 @@ pub(crate) fn plan_mission_in_with(
                 .collect();
             for r in per_chunk {
                 let (mut t, wps, w) = r?;
-                let wp_base = ws.row_wps.len() as u32;
+                let wp_base = ws.row_wps.len();
                 ws.row_wps.extend_from_slice(&wps);
                 for task in &mut t {
                     task.wp_start += wp_base;
@@ -3205,11 +3457,8 @@ pub(crate) fn plan_mission_in_with(
         RoutingStrategy::Optimized => {
             fill_spatial_order(&ws.tasks, &mut ws.spatial);
             let stride = estimate_skip_stride(&ws.tasks, &ws.spatial, robot, &mut ws.spacings);
-            let mut raw_candidates = build_candidate_orders(&ws.tasks, &ws.spatial, stride);
-            if cfg.max_seed_orders > 0 {
-                raw_candidates.sort_by_key(|c| c.0);
-                raw_candidates.truncate(cfg.max_seed_orders as usize);
-            }
+            let raw_candidates =
+                build_candidate_orders(&ws.tasks, &ws.spatial, stride, cfg.max_seed_orders);
             let mut candidates: Vec<Vec<usize>> = Vec::with_capacity(raw_candidates.len());
             for (_, cand) in raw_candidates {
                 if !candidates.iter().any(|prev| prev == &cand) {
@@ -3366,8 +3615,130 @@ pub(crate) fn plan_mission_in_with(
     ))
 }
 
+/// Projects a 2D point onto a polyline with precomputed cumulative 2D arc lengths `cum_s`,
+/// returning `(closest_arc_s, min_distance_m)`.
+fn project_point_onto_polyline_2d(p: [f64; 2], poly: &[[f64; 3]], cum_s: &[f64]) -> (f64, f64) {
+    let mut best_d2 = f64::INFINITY;
+    let mut best_s = 0.0;
+    for (idx, win) in poly.windows(2).enumerate() {
+        let ax = win[0][0];
+        let ay = win[0][1];
+        let vx = win[1][0] - ax;
+        let vy = win[1][1] - ay;
+        let len2 = vx * vx + vy * vy;
+        let t = if len2 > 1e-18 {
+            (((p[0] - ax) * vx + (p[1] - ay) * vy) / len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let qx = ax + t * vx;
+        let qy = ay + t * vy;
+        let dx = p[0] - qx;
+        let dy = p[1] - qy;
+        let d2 = dx * dx + dy * dy;
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_s = cum_s[idx] + t * sqrt(len2);
+        }
+    }
+    (best_s, sqrt(best_d2))
+}
+
+/// Computes cumulative absolute heading change (`rad`) along a polyline, skipping cusp reversals
+/// (`dot < 0`) when `allow_cusps` is true.
+fn polyline_total_turn_angle(wps: &[[f64; 3]], allow_cusps: bool) -> f64 {
+    let mut total = 0.0;
+    let mut prev_h: Option<f64> = None;
+    for win in wps.windows(2) {
+        let dx = win[1][0] - win[0][0];
+        let dy = win[1][1] - win[0][1];
+        if dx * dx + dy * dy <= 1e-12 {
+            continue;
+        }
+        let h = atan2(dy, dx);
+        if let Some(ph) = prev_h {
+            let d = fabs(angle_diff(h, ph));
+            if allow_cusps && d > 0.5 * PI + 1e-3 {
+                // Reversal cusp: track heading reverses by PI.
+                let rev_d = fabs(angle_diff(h, ph + PI));
+                total += rev_d;
+            } else {
+                total += d;
+            }
+        }
+        prev_h = Some(h);
+    }
+    total
+}
+
+/// Independently re-integrates a fishtail K-turn polyline (detecting reverse edges across cusps)
+/// against `dem` and `robot`, returning `(dist_m, energy_wh, max_long_pct, max_cross_pct)`.
+fn reintegrate_fishtail_turn(
+    wps: &[[f64; 3]],
+    robot: &RobotProfile,
+    cfg: &PlannerConfig,
+) -> Result<(f64, f64, f64, f64), crate::types::SegmentHazard> {
+    let rev_pen = (cfg.reverse_penalty_factor as f64).max(1.0);
+    let dem = cfg.dem.as_ref();
+    let mut is_rev = false;
+    let mut prev_dir: Option<[f64; 2]> = None;
+    let mut tot_dist = 0.0;
+    let mut tot_wh = 0.0;
+    let mut rev_dist = 0.0;
+    let mut max_long = 0.0_f64;
+    let mut max_cross = 0.0_f64;
+
+    for win in wps.windows(2) {
+        let p0 = win[0];
+        let p1 = win[1];
+        let dx = p1[0] - p0[0];
+        let dy = p1[1] - p0[1];
+        let horiz = sqrt(dx * dx + dy * dy);
+        if horiz > 1e-9 {
+            let dir = [dx / horiz, dy / horiz];
+            if let Some(pd) = prev_dir {
+                if dir[0] * pd[0] + dir[1] * pd[1] < -0.25 {
+                    is_rev = !is_rev;
+                }
+            }
+            prev_dir = Some(dir);
+        }
+        let speed = if is_rev {
+            (robot.headland_speed_m_s as f64 / rev_pen) as f32
+        } else {
+            robot.headland_speed_m_s
+        };
+        let cross_pct = if let Some(grid) = dem {
+            if horiz > 1e-9 {
+                let (gx, gy) = grid.sample_gradient(0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1]));
+                (100.0 * (gx * (-dy / horiz) + gy * (dx / horiz))) as f32
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        let se = evaluate_segment_energy(p0, p1, speed, cross_pct, robot)?;
+        tot_dist += se.distance_m;
+        if is_rev {
+            rev_dist += se.distance_m;
+        }
+        tot_wh += se.energy_wh;
+        max_long = max_long.max(fabs(se.long_slope_pct));
+        max_cross = max_cross.max(fabs(se.cross_slope_pct));
+    }
+
+    let turn_ang = polyline_total_turn_angle(wps, true);
+    tot_wh += headland_scrub_energy_wh(turn_ang, max_long.max(max_cross), cfg);
+    if rev_dist > 1e-6 {
+        tot_wh += (robot.aux_power_w as f64) * 3.0 / 3600.0;
+    }
+    Ok((tot_dist, tot_wh, max_long, max_cross))
+}
+
 /// Independently validates a [`MissionPlan`] against all safety, coverage, kinematic,
-/// headland-containment, and State-of-Charge reserve invariants.
+/// headland-containment, trajectory continuity, independent energy re-integration, and
+/// State-of-Charge reserve invariants.
 pub fn validate_mission(
     rows: &[RowPolyline],
     headland_boundary: &[[f64; 2]],
@@ -3381,6 +3752,15 @@ pub fn validate_mission(
     if let Err(e) = robot.validate() {
         violations.push(ValidationViolation {
             code: String::from("INVALID_ROBOT"),
+            sortie_index: None,
+            segment_index: None,
+            row_id: None,
+            message: format!("{e}"),
+        });
+    }
+    if let Err(e) = validate_config(cfg) {
+        violations.push(ValidationViolation {
+            code: String::from("INVALID_CONFIG"),
             sortie_index: None,
             segment_index: None,
             row_id: None,
@@ -3406,20 +3786,42 @@ pub fn validate_mission(
         });
     }
 
-    // Track covered distance per (row_id, pass_index) to support both whole rows and cross-aisle splits.
-    let mut expected_row_len: Vec<(u32, u8, f64)> = Vec::with_capacity(rows.len());
-    for row in rows {
-        let mut len = 0.0;
-        for w in row.waypoints.windows(2) {
-            len += crate::geometry::dist_3d(w[0], w[1]);
-        }
-        expected_row_len.push((row.row_id, row.passes_required, len));
+    // Precompute canonical reference row polylines + cumulative 2D arc lengths for exact
+    // per-(row_id, pass_index) interval coverage and geometric correspondence verification.
+    struct RefRow {
+        row_id: u32,
+        passes_required: u8,
+        has_cross_aisle: bool,
+        wps: Vec<[f64; 3]>,
+        cum_s: Vec<f64>,
+        total_horiz_len: f64,
+        pass_intervals: [Vec<(f64, f64)>; 2],
     }
-    let mut covered_len_by_row: Vec<(u32, f64, u32)> = rows
-        .iter()
-        .map(|r| (r.row_id, 0.0_f64, 0u32))
-        .collect();
-    covered_len_by_row.sort_unstable_by_key(|e| e.0);
+
+    let dem = cfg.dem.as_ref();
+    let mut ref_rows: Vec<RefRow> = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut wps = Vec::with_capacity(row.waypoints.len());
+        prepare_waypoints_into(&row.waypoints, dem, cfg.sample_z_from_dem, &mut wps);
+        let mut cum_s = Vec::with_capacity(wps.len());
+        let mut s_acc = 0.0;
+        cum_s.push(0.0);
+        for w in wps.windows(2) {
+            s_acc += dist_2d([w[0][0], w[0][1]], [w[1][0], w[1][1]]);
+            cum_s.push(s_acc);
+        }
+        let has_cross_aisle = cfg.cross_aisles.iter().any(|ca| ca.row_id == row.row_id);
+        ref_rows.push(RefRow {
+            row_id: row.row_id,
+            passes_required: row.passes_required,
+            has_cross_aisle,
+            wps,
+            cum_s,
+            total_horiz_len: s_acc,
+            pass_intervals: [Vec::new(), Vec::new()],
+        });
+    }
+    ref_rows.sort_unstable_by_key(|r| r.row_id);
 
     let r_min = robot.min_turn_radius_m as f64;
     let max_curv_limit = if r_min > 1e-9 {
@@ -3429,6 +3831,8 @@ pub fn validate_mission(
     };
 
     let checker = HeadlandChecker::new(headland_boundary);
+    let req_clear_cfg = (cfg.headland_clearance_m as f64).max(0.0);
+
     for sortie in &plan.sorties {
         if sortie.segments.is_empty() {
             violations.push(ValidationViolation {
@@ -3465,34 +3869,41 @@ pub fn validate_mission(
             }
         }
 
-        // Check battery SoC reserve invariant.
-        if sortie.min_soc_pct + 1e-3 < robot.reserve_soc_pct {
-            violations.push(ValidationViolation {
-                code: String::from("SOC_RESERVE_VIOLATION"),
-                sortie_index: Some(sortie.sortie_index),
-                segment_index: None,
-                row_id: None,
-                message: format!(
-                    "sortie min_soc_pct {:.2}% is below reserve {:.2}%",
-                    sortie.min_soc_pct, robot.reserve_soc_pct
-                ),
-            });
-        }
-        let recomputed_soc = soc_pct_after_energy(sortie.estimated_energy_wh as f64, robot);
-        if recomputed_soc + 1e-2 < robot.reserve_soc_pct {
-            violations.push(ValidationViolation {
-                code: String::from("ENERGY_BUDGET_EXCEEDED"),
-                sortie_index: Some(sortie.sortie_index),
-                segment_index: None,
-                row_id: None,
-                message: format!(
-                    "sortie energy {:.2} Wh yields SoC {:.2}% < reserve {:.2}%",
-                    sortie.estimated_energy_wh, recomputed_soc, robot.reserve_soc_pct
-                ),
-            });
-        }
+        let mut re_sortie_wh = 0.0_f64;
 
         for (seg_idx, seg) in sortie.segments.iter().enumerate() {
+            if seg.waypoints.len() < 2 {
+                violations.push(ValidationViolation {
+                    code: String::from("DEGENERATE_SEGMENT"),
+                    sortie_index: Some(sortie.sortie_index),
+                    segment_index: Some(seg_idx),
+                    row_id: seg.row_id,
+                    message: String::from("segment has fewer than 2 waypoints"),
+                });
+                continue;
+            }
+
+            // Consecutive segment spatial continuity check.
+            if seg_idx > 0 {
+                if let Some(prev_end) = sortie.segments[seg_idx - 1].waypoints.last() {
+                    let cur_start = seg.waypoints[0];
+                    let gap_xy = dist_2d([prev_end[0], prev_end[1]], [cur_start[0], cur_start[1]]);
+                    let gap_z = fabs(prev_end[2] - cur_start[2]);
+                    if gap_xy > 0.05 || gap_z > 0.05 {
+                        violations.push(ValidationViolation {
+                            code: String::from("SEGMENT_DISCONTINUITY"),
+                            sortie_index: Some(sortie.sortie_index),
+                            segment_index: Some(seg_idx),
+                            row_id: seg.row_id,
+                            message: format!(
+                                "gap to previous segment xy={gap_xy:.3} m z={gap_z:.3} m exceeds 0.05 m"
+                            ),
+                        });
+                    }
+                }
+            }
+
+            // Stored slope check (in addition to independent re-integration below).
             if seg.max_long_slope_pct > robot.max_long_slope_pct + 1e-3
                 || seg.max_cross_slope_pct > robot.max_cross_slope_pct + 1e-3
             {
@@ -3511,39 +3922,280 @@ pub fn validate_mission(
                 });
             }
 
-            if seg.kind == SegmentKind::HeadlandTurn {
-                if !checker.polyline_inside(&seg.waypoints, 0.0) {
-                    violations.push(ValidationViolation {
-                        code: String::from("HEADLAND_BOUNDARY_EXIT"),
-                        sortie_index: Some(sortie.sortie_index),
-                        segment_index: Some(seg_idx),
-                        row_id: seg.row_id,
-                        message: String::from("headland turn exits headland boundary polygon"),
-                    });
+            // Honest clearance threshold for headland maneuvers / transits.
+            let p_first = seg.waypoints[0];
+            let p_last = seg.waypoints[seg.waypoints.len() - 1];
+            let d_first = checker.signed_distance([p_first[0], p_first[1]]).max(0.0);
+            let d_last = checker.signed_distance([p_last[0], p_last[1]]).max(0.0);
+            let eff_clear = req_clear_cfg.min(d_first.min(d_last));
+
+            match seg.kind {
+                SegmentKind::RowScan => {
+                    if !checker.polyline_inside(&seg.waypoints, 0.0) {
+                        violations.push(ValidationViolation {
+                            code: String::from("ROW_BOUNDARY_EXIT"),
+                            sortie_index: Some(sortie.sortie_index),
+                            segment_index: Some(seg_idx),
+                            row_id: seg.row_id,
+                            message: String::from("row scan exits headland boundary polygon"),
+                        });
+                    }
+                    match evaluate_polyline_both_dirs(
+                        &seg.waypoints,
+                        robot.nominal_speed_m_s,
+                        dem,
+                        robot,
+                    ) {
+                        Ok((ev, _)) => {
+                            re_sortie_wh += ev.wh;
+                            if fabs(ev.dist - seg.distance_m as f64) > 0.05 * ev.dist.max(1.0) {
+                                violations.push(ValidationViolation {
+                                    code: String::from("DISTANCE_MISMATCH"),
+                                    sortie_index: Some(sortie.sortie_index),
+                                    segment_index: Some(seg_idx),
+                                    row_id: seg.row_id,
+                                    message: format!(
+                                        "stored distance {:.2} m disagrees with geometry {:.2} m",
+                                        seg.distance_m, ev.dist
+                                    ),
+                                });
+                            }
+                            if fabs(ev.wh - seg.energy_wh as f64) > 0.05 * ev.wh.max(0.5) {
+                                violations.push(ValidationViolation {
+                                    code: String::from("ENERGY_MISMATCH"),
+                                    sortie_index: Some(sortie.sortie_index),
+                                    segment_index: Some(seg_idx),
+                                    row_id: seg.row_id,
+                                    message: format!(
+                                        "stored row energy {:.3} Wh disagrees with re-integrated {:.3} Wh",
+                                        seg.energy_wh, ev.wh
+                                    ),
+                                });
+                            }
+                        }
+                        Err((_, hazard)) => {
+                            violations.push(ValidationViolation {
+                                code: String::from("SLOPE_EXCEEDED"),
+                                sortie_index: Some(sortie.sortie_index),
+                                segment_index: Some(seg_idx),
+                                row_id: seg.row_id,
+                                message: format!("independent row slope check failed: {hazard:?}"),
+                            });
+                        }
+                    }
+
+                    // Verify geometric correspondence and record covered [s_lo, s_hi] interval.
+                    match (seg.row_id, seg.pass_index) {
+                        (Some(rid), Some(pass_idx)) => {
+                            if let Ok(pos) = ref_rows.binary_search_by_key(&rid, |r| r.row_id) {
+                                let rr = &mut ref_rows[pos];
+                                if pass_idx < 1 || pass_idx > rr.passes_required {
+                                    violations.push(ValidationViolation {
+                                        code: String::from("INVALID_PASS_INDEX"),
+                                        sortie_index: Some(sortie.sortie_index),
+                                        segment_index: Some(seg_idx),
+                                        row_id: Some(rid),
+                                        message: format!(
+                                            "pass_index {pass_idx} outside 1..={}",
+                                            rr.passes_required
+                                        ),
+                                    });
+                                } else if rr.wps.len() >= 2 {
+                                    let mut max_dev = 0.0_f64;
+                                    let mut s_first = 0.0;
+                                    let mut s_last = 0.0;
+                                    for (k, &wp) in seg.waypoints.iter().enumerate() {
+                                        let (s_proj, d_proj) = project_point_onto_polyline_2d(
+                                            [wp[0], wp[1]],
+                                            &rr.wps,
+                                            &rr.cum_s,
+                                        );
+                                        if d_proj > max_dev {
+                                            max_dev = d_proj;
+                                        }
+                                        if k == 0 {
+                                            s_first = s_proj;
+                                        }
+                                        if k + 1 == seg.waypoints.len() {
+                                            s_last = s_proj;
+                                        }
+                                    }
+                                    if max_dev > 0.05 {
+                                        violations.push(ValidationViolation {
+                                            code: String::from("ROW_GEOMETRY_MISMATCH"),
+                                            sortie_index: Some(sortie.sortie_index),
+                                            segment_index: Some(seg_idx),
+                                            row_id: Some(rid),
+                                            message: format!(
+                                                "row scan deviates {:.3} m from input row polyline",
+                                                max_dev
+                                            ),
+                                        });
+                                    }
+                                    let (s_lo, s_hi) = if s_first <= s_last {
+                                        (s_first, s_last)
+                                    } else {
+                                        (s_last, s_first)
+                                    };
+                                    rr.pass_intervals[(pass_idx - 1) as usize].push((s_lo, s_hi));
+                                }
+                            } else {
+                                violations.push(ValidationViolation {
+                                    code: String::from("UNKNOWN_ROW_ID"),
+                                    sortie_index: Some(sortie.sortie_index),
+                                    segment_index: Some(seg_idx),
+                                    row_id: Some(rid),
+                                    message: format!("row_id {rid} does not exist in input rows"),
+                                });
+                            }
+                        }
+                        _ => {
+                            violations.push(ValidationViolation {
+                                code: String::from("MISSING_ROW_METADATA"),
+                                sortie_index: Some(sortie.sortie_index),
+                                segment_index: Some(seg_idx),
+                                row_id: seg.row_id,
+                                message: String::from("RowScan segment missing row_id or pass_index"),
+                            });
+                        }
+                    }
                 }
-                let allow_cusps = seg.turn_kind == TurnKind::FishtailKTurn;
-                let curv = max_polyline_curvature(&seg.waypoints, allow_cusps);
-                if curv > max_curv_limit {
-                    violations.push(ValidationViolation {
-                        code: String::from("CURVATURE_EXCEEDED"),
-                        sortie_index: Some(sortie.sortie_index),
-                        segment_index: Some(seg_idx),
-                        row_id: seg.row_id,
-                        message: format!(
-                            "headland turn curvature {:.5} 1/m exceeds 1/R_min {:.5} 1/m",
-                            curv, max_curv_limit
-                        ),
-                    });
-                }
-                // Tangent matching with preceding and succeeding RowScan segments (when R_min > 0).
-                if r_min > 1e-9 && seg.waypoints.len() >= 2 {
-                    if seg_idx > 0 && sortie.segments[seg_idx - 1].kind == SegmentKind::RowScan {
-                        let prev_wps = &sortie.segments[seg_idx - 1].waypoints;
-                        if prev_wps.len() >= 2 {
-                            let h_row = heading_2d(
-                                [prev_wps[prev_wps.len() - 2][0], prev_wps[prev_wps.len() - 2][1]],
-                                [prev_wps[prev_wps.len() - 1][0], prev_wps[prev_wps.len() - 1][1]],
+                SegmentKind::TransitFromDock | SegmentKind::TransitToDock => {
+                    if !checker.polyline_inside(&seg.waypoints, eff_clear) {
+                        violations.push(ValidationViolation {
+                            code: String::from("HEADLAND_BOUNDARY_EXIT"),
+                            sortie_index: Some(sortie.sortie_index),
+                            segment_index: Some(seg_idx),
+                            row_id: seg.row_id,
+                            message: String::from(
+                                "dock transit violates headland clearance boundary",
+                            ),
+                        });
+                    }
+                    if r_min > 1e-9 {
+                        let curv = max_polyline_curvature(&seg.waypoints, false);
+                        if curv > max_curv_limit {
+                            violations.push(ValidationViolation {
+                                code: String::from("CURVATURE_EXCEEDED"),
+                                sortie_index: Some(sortie.sortie_index),
+                                segment_index: Some(seg_idx),
+                                row_id: seg.row_id,
+                                message: format!(
+                                    "dock transit curvature {:.5} 1/m exceeds 1/R_min {:.5} 1/m",
+                                    curv, max_curv_limit
+                                ),
+                            });
+                        }
+                    }
+                    match evaluate_polyline_both_dirs(
+                        &seg.waypoints,
+                        robot.headland_speed_m_s,
+                        dem,
+                        robot,
+                    ) {
+                        Ok((ev, _)) => {
+                            let bend_ang = polyline_total_turn_angle(&seg.waypoints, false);
+                            let scrub = headland_scrub_energy_wh(
+                                bend_ang,
+                                ev.max_long.max(ev.max_cross),
+                                cfg,
                             );
+                            let re_wh = ev.wh + scrub;
+                            re_sortie_wh += re_wh;
+                            if fabs(ev.dist - seg.distance_m as f64) > 0.05 * ev.dist.max(1.0) {
+                                violations.push(ValidationViolation {
+                                    code: String::from("DISTANCE_MISMATCH"),
+                                    sortie_index: Some(sortie.sortie_index),
+                                    segment_index: Some(seg_idx),
+                                    row_id: seg.row_id,
+                                    message: format!(
+                                        "stored transit distance {:.2} m disagrees with geometry {:.2} m",
+                                        seg.distance_m, ev.dist
+                                    ),
+                                });
+                            }
+                            if fabs(re_wh - seg.energy_wh as f64) > 0.08 * re_wh.max(0.5) {
+                                violations.push(ValidationViolation {
+                                    code: String::from("ENERGY_MISMATCH"),
+                                    sortie_index: Some(sortie.sortie_index),
+                                    segment_index: Some(seg_idx),
+                                    row_id: seg.row_id,
+                                    message: format!(
+                                        "stored transit energy {:.3} Wh disagrees with re-integrated {:.3} Wh",
+                                        seg.energy_wh, re_wh
+                                    ),
+                                });
+                            }
+                        }
+                        Err((_, hazard)) => {
+                            violations.push(ValidationViolation {
+                                code: String::from("SLOPE_EXCEEDED"),
+                                sortie_index: Some(sortie.sortie_index),
+                                segment_index: Some(seg_idx),
+                                row_id: seg.row_id,
+                                message: format!("independent transit slope check failed: {hazard:?}"),
+                            });
+                        }
+                    }
+                }
+                SegmentKind::HeadlandTurn => {
+                    if !checker.polyline_inside(&seg.waypoints, eff_clear) {
+                        violations.push(ValidationViolation {
+                            code: String::from("HEADLAND_BOUNDARY_EXIT"),
+                            sortie_index: Some(sortie.sortie_index),
+                            segment_index: Some(seg_idx),
+                            row_id: seg.row_id,
+                            message: String::from(
+                                "headland turn violates headland clearance boundary",
+                            ),
+                        });
+                    }
+                    let allow_cusps = seg.turn_kind == TurnKind::FishtailKTurn;
+                    let curv = max_polyline_curvature(&seg.waypoints, allow_cusps);
+                    if curv > max_curv_limit {
+                        violations.push(ValidationViolation {
+                            code: String::from("CURVATURE_EXCEEDED"),
+                            sortie_index: Some(sortie.sortie_index),
+                            segment_index: Some(seg_idx),
+                            row_id: seg.row_id,
+                            message: format!(
+                                "headland turn curvature {:.5} 1/m exceeds 1/R_min {:.5} 1/m",
+                                curv, max_curv_limit
+                            ),
+                        });
+                    }
+
+                    // Tangent matching with preceding and succeeding RowScan segments (when R_min > 0).
+                    let prev_row_h = if seg_idx > 0
+                        && sortie.segments[seg_idx - 1].kind == SegmentKind::RowScan
+                    {
+                        let pw = &sortie.segments[seg_idx - 1].waypoints;
+                        if pw.len() >= 2 {
+                            Some(heading_2d(
+                                [pw[pw.len() - 2][0], pw[pw.len() - 2][1]],
+                                [pw[pw.len() - 1][0], pw[pw.len() - 1][1]],
+                            ))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let next_row_h = if seg_idx + 1 < sortie.segments.len()
+                        && sortie.segments[seg_idx + 1].kind == SegmentKind::RowScan
+                    {
+                        let nw = &sortie.segments[seg_idx + 1].waypoints;
+                        if nw.len() >= 2 {
+                            Some(heading_2d([nw[0][0], nw[0][1]], [nw[1][0], nw[1][1]]))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                    if r_min > 1e-9 {
+                        if let Some(h_row) = prev_row_h {
                             let h_turn = heading_2d(
                                 [seg.waypoints[0][0], seg.waypoints[0][1]],
                                 [seg.waypoints[1][0], seg.waypoints[1][1]],
@@ -3562,16 +4214,7 @@ pub fn validate_mission(
                                 });
                             }
                         }
-                    }
-                    if seg_idx + 1 < sortie.segments.len()
-                        && sortie.segments[seg_idx + 1].kind == SegmentKind::RowScan
-                    {
-                        let next_wps = &sortie.segments[seg_idx + 1].waypoints;
-                        if next_wps.len() >= 2 {
-                            let h_row = heading_2d(
-                                [next_wps[0][0], next_wps[0][1]],
-                                [next_wps[1][0], next_wps[1][1]],
-                            );
+                        if let Some(h_row) = next_row_h {
                             let n = seg.waypoints.len();
                             let h_turn = heading_2d(
                                 [seg.waypoints[n - 2][0], seg.waypoints[n - 2][1]],
@@ -3592,49 +4235,298 @@ pub fn validate_mission(
                             }
                         }
                     }
-                }
-            }
 
-            if seg.kind == SegmentKind::RowScan {
-                if let Some(rid) = seg.row_id {
-                    if let Ok(pos) = covered_len_by_row.binary_search_by_key(&rid, |e| e.0) {
-                        covered_len_by_row[pos].1 += seg.distance_m as f64;
-                        covered_len_by_row[pos].2 += 1;
+                    // Independent turn slope & energy re-integration.
+                    if seg.turn_kind == TurnKind::FishtailKTurn {
+                        match reintegrate_fishtail_turn(&seg.waypoints, robot, cfg) {
+                            Ok((re_dist, re_wh, _, _)) => {
+                                re_sortie_wh += re_wh;
+                                if fabs(re_dist - seg.distance_m as f64) > 0.05 * re_dist.max(1.0) {
+                                    violations.push(ValidationViolation {
+                                        code: String::from("DISTANCE_MISMATCH"),
+                                        sortie_index: Some(sortie.sortie_index),
+                                        segment_index: Some(seg_idx),
+                                        row_id: seg.row_id,
+                                        message: format!(
+                                            "stored fishtail distance {:.2} m disagrees with geometry {:.2} m",
+                                            seg.distance_m, re_dist
+                                        ),
+                                    });
+                                }
+                                if fabs(re_wh - seg.energy_wh as f64) > 0.10 * re_wh.max(0.5) {
+                                    violations.push(ValidationViolation {
+                                        code: String::from("ENERGY_MISMATCH"),
+                                        sortie_index: Some(sortie.sortie_index),
+                                        segment_index: Some(seg_idx),
+                                        row_id: seg.row_id,
+                                        message: format!(
+                                            "stored fishtail energy {:.3} Wh disagrees with re-integrated {:.3} Wh",
+                                            seg.energy_wh, re_wh
+                                        ),
+                                    });
+                                }
+                            }
+                            Err(hazard) => {
+                                violations.push(ValidationViolation {
+                                    code: String::from("SLOPE_EXCEEDED"),
+                                    sortie_index: Some(sortie.sortie_index),
+                                    segment_index: Some(seg_idx),
+                                    row_id: seg.row_id,
+                                    message: format!(
+                                        "independent fishtail slope check failed: {hazard:?}"
+                                    ),
+                                });
+                            }
+                        }
+                    } else {
+                        match evaluate_polyline_both_dirs(
+                            &seg.waypoints,
+                            robot.headland_speed_m_s,
+                            dem,
+                            robot,
+                        ) {
+                            Ok((ev, _)) => {
+                                let mut max_c = ev.max_cross;
+                                let mut extra_wh = 0.0;
+                                if seg.turn_kind == TurnKind::SkidSteer {
+                                    let seg_h = heading_2d(
+                                        [p_first[0], p_first[1]],
+                                        [p_last[0], p_last[1]],
+                                    );
+                                    let mut spin_ang = 0.0;
+                                    if dist_2d([p_first[0], p_first[1]], [p_last[0], p_last[1]])
+                                        > 1e-6
+                                    {
+                                        if let Some(h0) = prev_row_h {
+                                            spin_ang += fabs(angle_diff(seg_h, h0));
+                                            max_c = max_c.max(skid_steer_pivot_max_cross_slope(
+                                                [p_first[0], p_first[1]],
+                                                h0,
+                                                seg_h,
+                                                dem,
+                                            ));
+                                        }
+                                        if let Some(h1) = next_row_h {
+                                            spin_ang += fabs(angle_diff(h1, seg_h));
+                                            max_c = max_c.max(skid_steer_pivot_max_cross_slope(
+                                                [p_last[0], p_last[1]],
+                                                seg_h,
+                                                h1,
+                                                dem,
+                                            ));
+                                        }
+                                    } else if let (Some(h0), Some(h1)) = (prev_row_h, next_row_h) {
+                                        spin_ang = fabs(angle_diff(h1, h0));
+                                        max_c = max_c.max(skid_steer_pivot_max_cross_slope(
+                                            [p_first[0], p_first[1]],
+                                            h0,
+                                            h1,
+                                            dem,
+                                        ));
+                                    }
+                                    if max_c > (robot.max_cross_slope_pct as f64) + 1e-2 {
+                                        violations.push(ValidationViolation {
+                                            code: String::from("SLOPE_EXCEEDED"),
+                                            sortie_index: Some(sortie.sortie_index),
+                                            segment_index: Some(seg_idx),
+                                            row_id: seg.row_id,
+                                            message: format!(
+                                                "skid-steer pivot cross-slope {:.2}% exceeds limit {:.2}%",
+                                                max_c, robot.max_cross_slope_pct
+                                            ),
+                                        });
+                                    }
+                                    extra_wh += headland_scrub_energy_wh(
+                                        spin_ang,
+                                        ev.max_long.max(max_c),
+                                        cfg,
+                                    ) + (robot.aux_power_w as f64) * (spin_ang / 0.8) / 3600.0;
+                                } else {
+                                    let turn_ang = polyline_total_turn_angle(&seg.waypoints, false);
+                                    extra_wh += headland_scrub_energy_wh(
+                                        turn_ang,
+                                        ev.max_long.max(max_c),
+                                        cfg,
+                                    );
+                                }
+                                let re_wh = ev.wh + extra_wh;
+                                re_sortie_wh += re_wh;
+                                if fabs(ev.dist - seg.distance_m as f64) > 0.05 * ev.dist.max(1.0) {
+                                    violations.push(ValidationViolation {
+                                        code: String::from("DISTANCE_MISMATCH"),
+                                        sortie_index: Some(sortie.sortie_index),
+                                        segment_index: Some(seg_idx),
+                                        row_id: seg.row_id,
+                                        message: format!(
+                                            "stored turn distance {:.2} m disagrees with geometry {:.2} m",
+                                            seg.distance_m, ev.dist
+                                        ),
+                                    });
+                                }
+                                if fabs(re_wh - seg.energy_wh as f64) > 0.10 * re_wh.max(0.5) {
+                                    violations.push(ValidationViolation {
+                                        code: String::from("ENERGY_MISMATCH"),
+                                        sortie_index: Some(sortie.sortie_index),
+                                        segment_index: Some(seg_idx),
+                                        row_id: seg.row_id,
+                                        message: format!(
+                                            "stored turn energy {:.3} Wh disagrees with re-integrated {:.3} Wh",
+                                            seg.energy_wh, re_wh
+                                        ),
+                                    });
+                                }
+                            }
+                            Err((_, hazard)) => {
+                                violations.push(ValidationViolation {
+                                    code: String::from("SLOPE_EXCEEDED"),
+                                    sortie_index: Some(sortie.sortie_index),
+                                    segment_index: Some(seg_idx),
+                                    row_id: seg.row_id,
+                                    message: format!(
+                                        "independent turn slope check failed: {hazard:?}"
+                                    ),
+                                });
+                            }
+                        }
                     }
                 }
             }
         }
+
+        // Independent sortie energy & battery SoC reserve invariant checks.
+        if fabs(re_sortie_wh - sortie.estimated_energy_wh as f64) > 0.06 * re_sortie_wh.max(1.0) {
+            violations.push(ValidationViolation {
+                code: String::from("ENERGY_MISMATCH"),
+                sortie_index: Some(sortie.sortie_index),
+                segment_index: None,
+                row_id: None,
+                message: format!(
+                    "sortie estimated_energy_wh {:.2} Wh disagrees with re-integrated {:.2} Wh",
+                    sortie.estimated_energy_wh, re_sortie_wh
+                ),
+            });
+        }
+        let recomputed_soc = soc_pct_after_energy(re_sortie_wh, robot);
+        if sortie.min_soc_pct + 1e-3 < robot.reserve_soc_pct {
+            violations.push(ValidationViolation {
+                code: String::from("SOC_RESERVE_VIOLATION"),
+                sortie_index: Some(sortie.sortie_index),
+                segment_index: None,
+                row_id: None,
+                message: format!(
+                    "sortie min_soc_pct {:.2}% is below reserve {:.2}%",
+                    sortie.min_soc_pct, robot.reserve_soc_pct
+                ),
+            });
+        }
+        if recomputed_soc + 1e-2 < robot.reserve_soc_pct {
+            violations.push(ValidationViolation {
+                code: String::from("ENERGY_BUDGET_EXCEEDED"),
+                sortie_index: Some(sortie.sortie_index),
+                segment_index: None,
+                row_id: None,
+                message: format!(
+                    "re-integrated sortie energy {:.2} Wh yields SoC {:.2}% < reserve {:.2}%",
+                    re_sortie_wh, recomputed_soc, robot.reserve_soc_pct
+                ),
+            });
+        }
+        if sortie.min_soc_pct > recomputed_soc + 1.0 {
+            violations.push(ValidationViolation {
+                code: String::from("SOC_MISMATCH"),
+                sortie_index: Some(sortie.sortie_index),
+                segment_index: None,
+                row_id: None,
+                message: format!(
+                    "stored min_soc_pct {:.2}% exceeds re-integrated end SoC {:.2}%",
+                    sortie.min_soc_pct, recomputed_soc
+                ),
+            });
+        }
     }
 
-    // Verify 100% row coverage and exact pass count.
-    let has_cross_aisles = !cfg.cross_aisles.is_empty();
-    for (rid, passes, row_len) in expected_row_len {
-        let expected_total = row_len * (passes as f64);
-        let Ok(pos) = covered_len_by_row.binary_search_by_key(&rid, |e| e.0) else {
-            continue;
-        };
-        let (_, cov_len, cov_count) = covered_len_by_row[pos];
-        if !has_cross_aisles && cov_count != passes as u32 {
-            violations.push(ValidationViolation {
-                code: String::from("COVERAGE_PASS_COUNT"),
-                sortie_index: None,
-                segment_index: None,
-                row_id: Some(rid),
-                message: format!(
-                    "row {rid} covered {cov_count} times, expected {passes}"
-                ),
-            });
-        } else if fabs(cov_len - expected_total) > 0.02 * expected_total.max(1.0) {
-            violations.push(ValidationViolation {
-                code: String::from("COVERAGE_LENGTH_MISMATCH"),
-                sortie_index: None,
-                segment_index: None,
-                row_id: Some(rid),
-                message: format!(
-                    "row {rid} covered length {:.2} m differs from expected {:.2} m",
-                    cov_len, expected_total
-                ),
-            });
+    // Verify 100% row coverage, exact pass count, and exact interval partition per (row_id, pass).
+    for rr in &mut ref_rows {
+        let len = rr.total_horiz_len;
+        let tol = (0.02 * len).clamp(0.05, 0.5);
+        for pass_i in 0..(rr.passes_required as usize) {
+            let ivs = &mut rr.pass_intervals[pass_i];
+            if ivs.is_empty() {
+                violations.push(ValidationViolation {
+                    code: String::from("COVERAGE_PASS_COUNT"),
+                    sortie_index: None,
+                    segment_index: None,
+                    row_id: Some(rr.row_id),
+                    message: format!("row {} pass {} is uncovered", rr.row_id, pass_i + 1),
+                });
+                continue;
+            }
+            if !rr.has_cross_aisle && ivs.len() != 1 {
+                violations.push(ValidationViolation {
+                    code: String::from("COVERAGE_PASS_COUNT"),
+                    sortie_index: None,
+                    segment_index: None,
+                    row_id: Some(rr.row_id),
+                    message: format!(
+                        "row {} pass {} covered in {} segments without cross-aisles",
+                        rr.row_id,
+                        pass_i + 1,
+                        ivs.len()
+                    ),
+                });
+                continue;
+            }
+            ivs.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+            let mut cursor = 0.0;
+            let mut bad = false;
+            for &(lo, hi) in ivs.iter() {
+                if lo > cursor + tol {
+                    violations.push(ValidationViolation {
+                        code: String::from("COVERAGE_GAP"),
+                        sortie_index: None,
+                        segment_index: None,
+                        row_id: Some(rr.row_id),
+                        message: format!(
+                            "row {} pass {} has uncovered gap [{cursor:.2}, {lo:.2}] m",
+                            rr.row_id,
+                            pass_i + 1
+                        ),
+                    });
+                    bad = true;
+                    break;
+                }
+                if lo < cursor - tol {
+                    violations.push(ValidationViolation {
+                        code: String::from("COVERAGE_OVERLAP"),
+                        sortie_index: None,
+                        segment_index: None,
+                        row_id: Some(rr.row_id),
+                        message: format!(
+                            "row {} pass {} has overlapping coverage at {lo:.2} m (cursor {cursor:.2} m)",
+                            rr.row_id,
+                            pass_i + 1
+                        ),
+                    });
+                    bad = true;
+                    break;
+                }
+                cursor = cursor.max(hi);
+            }
+            if !bad && cursor + tol < len {
+                violations.push(ValidationViolation {
+                    code: String::from("COVERAGE_LENGTH_MISMATCH"),
+                    sortie_index: None,
+                    segment_index: None,
+                    row_id: Some(rr.row_id),
+                    message: format!(
+                        "row {} pass {} covered to {:.2} m, expected {:.2} m",
+                        rr.row_id,
+                        pass_i + 1,
+                        cursor,
+                        len
+                    ),
+                });
+            }
         }
     }
 

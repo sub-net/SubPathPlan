@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::ffi::{c_char, CString};
-use std::mem::size_of;
+use std::mem::{align_of, size_of};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::slice;
@@ -134,6 +134,17 @@ fn ranges_overlap(a_start: usize, a_len: usize, b_start: usize, b_len: usize) ->
     a_start < b_end && b_start < a_end
 }
 
+fn check_aligned<T>(ptr: *const T, label: &'static str) -> Result<(), (i32, String)> {
+    let align = align_of::<T>();
+    if (ptr as usize) & (align - 1) != 0 {
+        return Err((
+            SUB_PATHPLAN_ERR_INVALID_ARG,
+            format!("misaligned pointer for {label} (requires {align}-byte alignment)"),
+        ));
+    }
+    Ok(())
+}
+
 unsafe fn checked_slice<'a, T>(
     ptr: *const T,
     len: usize,
@@ -148,6 +159,7 @@ unsafe fn checked_slice<'a, T>(
             format!("null pointer for {label} with non-zero length {len}"),
         ));
     }
+    check_aligned(ptr, label)?;
     let byte_len = len.checked_mul(size_of::<T>()).ok_or_else(|| {
         (
             SUB_PATHPLAN_ERR_INVALID_ARG,
@@ -166,7 +178,7 @@ unsafe fn checked_slice<'a, T>(
             format!("{label} range overflows address space"),
         ));
     }
-    // SAFETY: Caller guarantees `ptr` is aligned and readable for `len` elements during this call.
+    // SAFETY: Caller guarantees `ptr` is readable for `len` initialized elements; alignment and bounds checked above.
     Ok(unsafe { slice::from_raw_parts(ptr, len) })
 }
 
@@ -278,9 +290,11 @@ pub struct SubPlannerConfig {
     pub reverse_penalty_factor: f32,
     pub headland_clearance_m: f32,
     pub arc_sample_step_m: f32,
+    pub turn_arc_max_step_rad: f32,
+    pub transit_sample_step_m: f32,
     pub max_local_search_iters: u32,
+    pub max_seed_orders: u32,
     pub strategy: u32,
-    pub _reserved: u32,
 }
 
 impl From<&PlannerConfig> for SubPlannerConfig {
@@ -295,9 +309,11 @@ impl From<&PlannerConfig> for SubPlannerConfig {
             reverse_penalty_factor: cfg.reverse_penalty_factor,
             headland_clearance_m: cfg.headland_clearance_m,
             arc_sample_step_m: cfg.arc_sample_step_m,
+            turn_arc_max_step_rad: cfg.turn_arc_max_step_rad,
+            transit_sample_step_m: cfg.transit_sample_step_m,
             max_local_search_iters: cfg.max_local_search_iters,
+            max_seed_orders: cfg.max_seed_orders,
             strategy,
-            _reserved: 0,
         }
     }
 }
@@ -312,6 +328,8 @@ impl TryFrom<&SubPlannerConfig> for PlannerConfig {
             c.reverse_penalty_factor,
             c.headland_clearance_m,
             c.arc_sample_step_m,
+            c.turn_arc_max_step_rad,
+            c.transit_sample_step_m,
         ];
         if vals.iter().any(|v| !v.is_finite()) {
             return Err((
@@ -323,7 +341,10 @@ impl TryFrom<&SubPlannerConfig> for PlannerConfig {
             || c.turn_slope_factor < 0.0
             || c.reverse_penalty_factor < 1.0
             || c.headland_clearance_m < 0.0
-            || c.arc_sample_step_m <= 0.0
+            || c.arc_sample_step_m < 0.05
+            || !(0.0..=1.0).contains(&c.turn_arc_max_step_rad)
+            || (c.transit_sample_step_m != 0.0
+                && !(0.25..=50.0).contains(&c.transit_sample_step_m))
         {
             return Err((
                 SUB_PATHPLAN_ERR_INVALID_ARG,
@@ -346,7 +367,10 @@ impl TryFrom<&SubPlannerConfig> for PlannerConfig {
             reverse_penalty_factor: c.reverse_penalty_factor,
             headland_clearance_m: c.headland_clearance_m,
             arc_sample_step_m: c.arc_sample_step_m,
+            turn_arc_max_step_rad: c.turn_arc_max_step_rad,
+            transit_sample_step_m: c.transit_sample_step_m,
             max_local_search_iters: c.max_local_search_iters,
+            max_seed_orders: c.max_seed_orders,
             strategy,
             ..Self::default()
         })
@@ -469,6 +493,10 @@ pub unsafe extern "C" fn sub_pathplan_robot_profile_default(
             );
             return SUB_PATHPLAN_ERR_NULL_POINTER;
         }
+        if let Err((code, msg)) = check_aligned(out_profile, "out_profile") {
+            set_last_error(code, msg);
+            return code;
+        }
         // SAFETY: `out_profile` is non-null, aligned, and writable.
         unsafe {
             out_profile.write(SubRobotProfile::from(RobotProfile::default()));
@@ -498,6 +526,10 @@ pub unsafe extern "C" fn sub_pathplan_config_default(out_config: *mut SubPlanner
                 "null out_config pointer passed to sub_pathplan_config_default",
             );
             return SUB_PATHPLAN_ERR_NULL_POINTER;
+        }
+        if let Err((code, msg)) = check_aligned(out_config, "out_config") {
+            set_last_error(code, msg);
+            return code;
         }
         let defaults = PlannerConfig::default();
         // SAFETY: `out_config` is non-null, aligned, and writable.
@@ -540,7 +572,11 @@ pub unsafe extern "C" fn sub_pathplan_plan(
             );
             return SUB_PATHPLAN_ERR_NULL_POINTER;
         }
-        // SAFETY: `out_plan` is non-null and writable; initialize to NULL on entry.
+        if let Err((code, msg)) = check_aligned(out_plan, "out_plan") {
+            set_last_error(code, msg);
+            return code;
+        }
+        // SAFETY: `out_plan` is non-null, aligned, and writable; initialize to NULL on entry.
         unsafe {
             out_plan.write(ptr::null_mut());
         }
@@ -550,6 +586,19 @@ pub unsafe extern "C" fn sub_pathplan_plan(
                 "null dock_xyz_m or robot pointer passed to sub_pathplan_plan",
             );
             return SUB_PATHPLAN_ERR_NULL_POINTER;
+        }
+        if let Err((code, msg)) = check_aligned(dock_xyz_m, "dock_xyz_m")
+            .and_then(|()| check_aligned(robot, "robot"))
+            .and_then(|()| {
+                if config.is_null() {
+                    Ok(())
+                } else {
+                    check_aligned(config, "config")
+                }
+            })
+        {
+            set_last_error(code, msg);
+            return code;
         }
 
         // SAFETY: Checked for null above; caller guarantees readability for this call.
@@ -698,6 +747,12 @@ pub unsafe extern "C" fn sub_pathplan_plan_summary(
             );
             return SUB_PATHPLAN_ERR_NULL_POINTER;
         }
+        if let Err((code, msg)) =
+            check_aligned(plan, "plan").and_then(|()| check_aligned(out_summary, "out_summary"))
+        {
+            set_last_error(code, msg);
+            return code;
+        }
         // SAFETY: Checked for null above.
         let inner = &(unsafe { &*plan }).inner;
         let min_soc_pct = if inner.sorties.is_empty() {
@@ -769,6 +824,12 @@ pub unsafe extern "C" fn sub_pathplan_sortie_summary(
             );
             return SUB_PATHPLAN_ERR_NULL_POINTER;
         }
+        if let Err((code, msg)) =
+            check_aligned(plan, "plan").and_then(|()| check_aligned(out_sortie, "out_sortie"))
+        {
+            set_last_error(code, msg);
+            return code;
+        }
         // SAFETY: Checked for null above.
         let inner = &(unsafe { &*plan }).inner;
         let Some(sortie) = inner.sorties.get(sortie_index as usize) else {
@@ -829,6 +890,19 @@ pub unsafe extern "C" fn sub_pathplan_plan_to_json(
                 "null pointer passed to sub_pathplan_plan_to_json",
             );
             return SUB_PATHPLAN_ERR_NULL_POINTER;
+        }
+        if let Err((code, msg)) = check_aligned(plan, "plan")
+            .and_then(|()| check_aligned(out_json, "out_json"))
+            .and_then(|()| {
+                if out_len.is_null() {
+                    Ok(())
+                } else {
+                    check_aligned(out_len, "out_len")
+                }
+            })
+        {
+            set_last_error(code, msg);
+            return code;
         }
         if !out_len.is_null()
             && ranges_overlap(
@@ -892,6 +966,16 @@ pub unsafe extern "C" fn sub_pathplan_plan_json(
                 "null out_json pointer passed to sub_pathplan_plan_json",
             );
             return SUB_PATHPLAN_ERR_NULL_POINTER;
+        }
+        if let Err((code, msg)) = check_aligned(out_json, "out_json").and_then(|()| {
+            if out_len.is_null() {
+                Ok(())
+            } else {
+                check_aligned(out_len, "out_len")
+            }
+        }) {
+            set_last_error(code, msg);
+            return code;
         }
         if !out_len.is_null()
             && ranges_overlap(
