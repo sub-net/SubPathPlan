@@ -16,7 +16,7 @@ The workspace uses Rust edition 2021 (`rust-version = "1.87"`) with four crates 
 | **`sub-pathplan-ffi`** | `libsub_pathplan.so.0`, `libsub_pathplan.a` | Panic-safe C99 FFI (`cdylib`, `staticlib`, `rlib`, `serde`, `std`, `simd`, `parallel`), `include/sub_pathplan.h`, ELF SONAME `libsub_pathplan.so.0`, and `sub-pathplan.pc`. |
 | **`sub-pathplan-wasm`** | `sub_pathplan_wasm` | `wasm-bindgen` bindings (`serde`, `std`, single-threaded) for browser mission previews, GeoJSON overlays, per-sortie State-of-Charge (SoC) curves, and slope heatmaps. |
 
-### Core Feature Flags (`sub-pathplan-core` v0.4.0)
+### Core Feature Flags (`sub-pathplan-core` v0.5.0)
 
 | Feature | Implies | Behavior |
 |---|---|---|
@@ -206,7 +206,7 @@ packaging/build-debs.sh --out-dir dist/
 - **Fishtail turns in optimized plan:** `0`
 - **Release single-core latency:** `< 50 ms`
 
-Measured benchmark results (`v0.4.0`, `std` + `simd` + `parallel`, `0` validation violations, `min_soc_pct >= 20%`):
+Measured benchmark results (`v0.5.0`, `std` + `simd` + `parallel`, `0` validation violations, `min_soc_pct >= 20%`):
 
 | Workload | Total energy reduction | Headland energy reduction | Headland distance reduction | Fishtail turns | Notes |
 |---|---:|---:|---:|---:|---|
