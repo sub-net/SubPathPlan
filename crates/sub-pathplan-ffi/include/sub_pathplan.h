@@ -16,9 +16,9 @@ extern "C" {
 #endif
 
 #define SUB_PATHPLAN_VERSION_MAJOR 0
-#define SUB_PATHPLAN_VERSION_MINOR 5
-#define SUB_PATHPLAN_VERSION_PATCH 1
-#define SUB_PATHPLAN_VERSION_STRING "0.5.1"
+#define SUB_PATHPLAN_VERSION_MINOR 6
+#define SUB_PATHPLAN_VERSION_PATCH 0
+#define SUB_PATHPLAN_VERSION_STRING "0.6.0"
 
 /* Return codes for functions returning int32_t. */
 #define SUB_PATHPLAN_OK 0
@@ -147,7 +147,7 @@ typedef struct SubSortieSummary {
 } SubSortieSummary;
 
 /*
- * Return the static NUL-terminated library version string (e.g. "0.5.1").
+ * Return the static NUL-terminated library version string (e.g. "0.6.0").
  * Does not modify sub_pathplan_last_error() or sub_pathplan_last_error_code().
  */
 const char *sub_pathplan_version(void);

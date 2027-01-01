@@ -233,7 +233,7 @@ dependencies = [
 
 [[package]]
 name = "sub-pathplan-cli"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -242,7 +242,7 @@ dependencies = [
 
 [[package]]
 name = "sub-pathplan-core"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "libm",
  "pulp",
@@ -252,7 +252,7 @@ dependencies = [
 
 [[package]]
 name = "sub-pathplan-ffi"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "serde_json",
  "sub-pathplan-core",
@@ -260,7 +260,7 @@ dependencies = [
 
 [[package]]
 name = "sub-pathplan-wasm"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",
