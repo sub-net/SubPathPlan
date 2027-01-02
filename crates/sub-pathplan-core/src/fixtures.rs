@@ -47,9 +47,20 @@ pub fn synthetic_field_with_rows(row_count: usize) -> MissionInput {
     let cell_size_m = 4.0_f64;
     let dem_width_m = span_x + 2.0 * (headland_pad_x + 4.0);
     let dem_height_m = avg_row_len_m + 30.0 + 2.0 * (headland_pad_y + 4.0);
-    let cols = (dem_width_m / cell_size_m) as usize + 2;
-    let rows_n = (dem_height_m / cell_size_m) as usize + 2;
-    let mut elevations_m = Vec::with_capacity(cols * rows_n);
+    assert!(
+        dem_width_m.is_finite() && dem_height_m.is_finite(),
+        "synthetic field dimensions must be finite"
+    );
+    let cols = ((dem_width_m / cell_size_m) as usize)
+        .checked_add(2)
+        .expect("synthetic field DEM cols overflow");
+    let rows_n = ((dem_height_m / cell_size_m) as usize)
+        .checked_add(2)
+        .expect("synthetic field DEM rows overflow");
+    let cell_count = cols
+        .checked_mul(rows_n)
+        .expect("synthetic field DEM cell count overflow");
+    let mut elevations_m = Vec::with_capacity(cell_count);
     for r in 0..rows_n {
         let y = dem_origin_y + (r as f64) * cell_size_m;
         for c in 0..cols {

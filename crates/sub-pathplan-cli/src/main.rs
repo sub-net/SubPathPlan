@@ -228,10 +228,66 @@ fn read_text(path: &str) -> Result<String, CliError> {
     }
 }
 
+const MAX_BENCH_ROWS: usize = 10_000;
+const MAX_BENCH_BATCH: usize = 1024;
+
+fn write_atomic(path: &str, bytes: &[u8]) -> Result<(), CliError> {
+    let target = std::path::Path::new(path);
+    let parent = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => std::path::Path::new("."),
+    };
+    let pid = std::process::id();
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut created = None;
+    for attempt in 0..8u32 {
+        let tmp_path = parent.join(format!(".tmp.{pid}.{nonce}.{attempt}"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(f) => {
+                created = Some((tmp_path, f));
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(CliError::runtime(format!(
+                    "failed creating temp file '{}': {e}",
+                    tmp_path.display()
+                )));
+            }
+        }
+    }
+    let (tmp_path, mut file) = created.ok_or_else(|| {
+        CliError::runtime(format!("failed creating temp file for '{path}': too many collisions"))
+    })?;
+    let write_res = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| CliError::runtime(format!("failed writing '{}': {e}", tmp_path.display())));
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(e) = fs::rename(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CliError::runtime(format!(
+            "failed renaming '{}' to '{path}': {e}",
+            tmp_path.display()
+        )));
+    }
+    Ok(())
+}
+
 fn write_text(path: Option<&str>, content: &str) -> Result<(), CliError> {
     match path {
-        Some(p) if p != "-" => fs::write(p, content)
-            .map_err(|e| CliError::runtime(format!("failed writing '{p}': {e}"))),
+        Some(p) if p != "-" => write_atomic(p, content.as_bytes()),
         _ => {
             let mut stdout = io::stdout().lock();
             stdout
@@ -1790,8 +1846,10 @@ fn cmd_bench(args: &[String]) -> Result<(), CliError> {
                 row_count = raw
                     .parse::<usize>()
                     .map_err(|_| CliError::usage(format!("invalid --rows '{raw}'")))?;
-                if row_count == 0 {
-                    return Err(CliError::usage("--rows must be >= 1"));
+                if row_count == 0 || row_count > MAX_BENCH_ROWS {
+                    return Err(CliError::usage(format!(
+                        "--rows must be in 1..={MAX_BENCH_ROWS}"
+                    )));
                 }
             }
             "--batch" => {
@@ -1799,8 +1857,10 @@ fn cmd_bench(args: &[String]) -> Result<(), CliError> {
                 batch_size = raw
                     .parse::<usize>()
                     .map_err(|_| CliError::usage(format!("invalid --batch '{raw}'")))?;
-                if batch_size == 0 {
-                    return Err(CliError::usage("--batch must be >= 1"));
+                if batch_size == 0 || batch_size > MAX_BENCH_BATCH {
+                    return Err(CliError::usage(format!(
+                        "--batch must be in 1..={MAX_BENCH_BATCH}"
+                    )));
                 }
             }
             "--fast" => fast = true,

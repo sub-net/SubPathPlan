@@ -127,6 +127,14 @@ fn eval_edge_dem_subdivided_both_dirs(
     let dx_tot = p1[0] - p0[0];
     let dy_tot = p1[1] - p0[1];
     let d_horiz = sqrt(dx_tot * dx_tot + dy_tot * dy_tot);
+    if !d_horiz.is_finite() {
+        return Err(SegmentHazard::SlopeExceeded {
+            long_slope_pct: f32::INFINITY,
+            max_long_slope_pct: robot.max_long_slope_pct,
+            cross_slope_pct: 0.0,
+            max_cross_slope_pct: robot.max_cross_slope_pct,
+        });
+    }
     if d_horiz <= 1e-12 {
         let f = evaluate_segment_energy(p0, p1, speed_m_s, 0.0, robot)?;
         let r = evaluate_segment_energy(p1, p0, speed_m_s, 0.0, robot)?;
@@ -152,8 +160,16 @@ fn eval_edge_dem_subdivided_both_dirs(
     let ux = (dx_tot / d_horiz) as f32;
     let uy = (dy_tot / d_horiz) as f32;
     let ds_horiz = (d_horiz / (n as f64)) as f32;
-    let inv_ds_horiz = 1.0_f32 / ds_horiz;
     let ds_h2 = ds_horiz * ds_horiz;
+    if !ds_horiz.is_finite() || ds_horiz <= 0.0 || !ds_h2.is_finite() {
+        return Err(SegmentHazard::SlopeExceeded {
+            long_slope_pct: f32::INFINITY,
+            max_long_slope_pct: robot.max_long_slope_pct,
+            cross_slope_pct: 0.0,
+            max_cross_slope_pct: robot.max_cross_slope_pct,
+        });
+    }
+    let inv_ds_horiz = 1.0_f32 / ds_horiz;
     let dx_step = (dx_tot / (n as f64)) as f32;
     let dy_step = (dy_tot / (n as f64)) as f32;
 

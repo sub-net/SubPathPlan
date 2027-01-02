@@ -45,6 +45,8 @@ pub const SUB_PATHPLAN_STRATEGY_NAIVE_FISHTAIL_FAST: u32 = 3;
 const VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
 const EMPTY_CSTR: &[u8] = b"\0";
 const PANIC_FALLBACK_CSTR: &[u8] = b"internal panic\0";
+/// Maximum accepted JSON payload size in bytes (16 MiB), matching `sub-pathplan-wasm`.
+const MAX_INPUT_JSON_BYTES: usize = 16 * 1024 * 1024;
 
 enum ErrorSlot {
     None,
@@ -581,10 +583,6 @@ pub unsafe extern "C" fn sub_pathplan_plan(
             set_last_error(code, msg);
             return code;
         }
-        // SAFETY: `out_plan` is non-null, aligned, and writable; initialize to NULL on entry.
-        unsafe {
-            out_plan.write(ptr::null_mut());
-        }
         if dock_xyz_m.is_null() || robot.is_null() {
             set_last_error(
                 SUB_PATHPLAN_ERR_NULL_POINTER,
@@ -605,8 +603,80 @@ pub unsafe extern "C" fn sub_pathplan_plan(
             set_last_error(code, msg);
             return code;
         }
+        let raw_rows = match unsafe { checked_slice(rows, row_count, "rows") } {
+            Ok(s) => s,
+            Err((code, msg)) => {
+                set_last_error(code, msg);
+                return code;
+            }
+        };
+        let raw_headland =
+            match unsafe { checked_slice(headland_boundary, headland_count, "headland_boundary") } {
+                Ok(s) => s,
+                Err((code, msg)) => {
+                    set_last_error(code, msg);
+                    return code;
+                }
+            };
+        let out_addr = out_plan as usize;
+        let out_size = size_of::<*mut SubMissionPlan>();
+        if ranges_overlap(out_addr, out_size, dock_xyz_m as usize, size_of::<SubPoint3D>())
+            || ranges_overlap(out_addr, out_size, robot as usize, size_of::<SubRobotProfile>())
+            || (!config.is_null()
+                && ranges_overlap(
+                    out_addr,
+                    out_size,
+                    config as usize,
+                    size_of::<SubPlannerConfig>(),
+                ))
+            || ranges_overlap(
+                out_addr,
+                out_size,
+                raw_rows.as_ptr() as usize,
+                std::mem::size_of_val(raw_rows),
+            )
+            || ranges_overlap(
+                out_addr,
+                out_size,
+                raw_headland.as_ptr() as usize,
+                std::mem::size_of_val(raw_headland),
+            )
+        {
+            set_last_error(
+                SUB_PATHPLAN_ERR_INVALID_ARG,
+                "out_plan overlaps input buffer",
+            );
+            return SUB_PATHPLAN_ERR_INVALID_ARG;
+        }
+        for row in raw_rows {
+            let wps = match unsafe {
+                checked_slice(row.waypoints, row.waypoint_count, "row.waypoints")
+            } {
+                Ok(s) => s,
+                Err((code, msg)) => {
+                    set_last_error(code, msg);
+                    return code;
+                }
+            };
+            if ranges_overlap(
+                out_addr,
+                out_size,
+                wps.as_ptr() as usize,
+                std::mem::size_of_val(wps),
+            ) {
+                set_last_error(
+                    SUB_PATHPLAN_ERR_INVALID_ARG,
+                    "out_plan overlaps row.waypoints buffer",
+                );
+                return SUB_PATHPLAN_ERR_INVALID_ARG;
+            }
+        }
+        // SAFETY: `out_plan` is non-null, aligned, disjoint from all inputs, and writable.
+        unsafe {
+            out_plan.write(ptr::null_mut());
+        }
 
-        // SAFETY: Checked for null above; caller guarantees readability for this call.
+        // SAFETY: Checked for null and alignment above; caller guarantees readability for this call.
         let dock_c = unsafe { &*dock_xyz_m };
         if !dock_c.x_m.is_finite() || !dock_c.y_m.is_finite() || !dock_c.z_m.is_finite() {
             set_last_error(
@@ -617,7 +687,7 @@ pub unsafe extern "C" fn sub_pathplan_plan(
         }
         let dock = [dock_c.x_m, dock_c.y_m, dock_c.z_m];
 
-        // SAFETY: Checked for null above.
+        // SAFETY: Checked for null and alignment above.
         let robot_core = match RobotProfile::try_from(unsafe { &*robot }) {
             Ok(p) => p,
             Err((code, msg)) => {
@@ -638,22 +708,6 @@ pub unsafe extern "C" fn sub_pathplan_plan(
                 }
             }
         };
-
-        let raw_rows = match unsafe { checked_slice(rows, row_count, "rows") } {
-            Ok(s) => s,
-            Err((code, msg)) => {
-                set_last_error(code, msg);
-                return code;
-            }
-        };
-        let raw_headland =
-            match unsafe { checked_slice(headland_boundary, headland_count, "headland_boundary") } {
-                Ok(s) => s,
-                Err((code, msg)) => {
-                    set_last_error(code, msg);
-                    return code;
-                }
-            };
 
         let mut core_headland = Vec::with_capacity(raw_headland.len());
         for (idx, pt) in raw_headland.iter().enumerate() {
@@ -909,17 +963,27 @@ pub unsafe extern "C" fn sub_pathplan_plan_to_json(
             set_last_error(code, msg);
             return code;
         }
-        if !out_len.is_null()
-            && ranges_overlap(
+        if ranges_overlap(
+            out_json as usize,
+            size_of::<*mut c_char>(),
+            plan as usize,
+            size_of::<SubMissionPlan>(),
+        ) || (!out_len.is_null()
+            && (ranges_overlap(
                 out_json as usize,
                 size_of::<*mut c_char>(),
                 out_len as usize,
                 size_of::<usize>(),
-            )
+            ) || ranges_overlap(
+                out_len as usize,
+                size_of::<usize>(),
+                plan as usize,
+                size_of::<SubMissionPlan>(),
+            )))
         {
             set_last_error(
                 SUB_PATHPLAN_ERR_INVALID_ARG,
-                "out_json and out_len must not overlap",
+                "output pointers must not overlap each other or plan",
             );
             return SUB_PATHPLAN_ERR_INVALID_ARG;
         }
@@ -982,27 +1046,6 @@ pub unsafe extern "C" fn sub_pathplan_plan_json(
             set_last_error(code, msg);
             return code;
         }
-        if !out_len.is_null()
-            && ranges_overlap(
-                out_json as usize,
-                size_of::<*mut c_char>(),
-                out_len as usize,
-                size_of::<usize>(),
-            )
-        {
-            set_last_error(
-                SUB_PATHPLAN_ERR_INVALID_ARG,
-                "out_json and out_len must not overlap",
-            );
-            return SUB_PATHPLAN_ERR_INVALID_ARG;
-        }
-        // SAFETY: Validated non-null and disjoint above.
-        unsafe {
-            out_json.write(ptr::null_mut());
-            if !out_len.is_null() {
-                out_len.write(0);
-            }
-        }
         if input_json.is_null() {
             set_last_error(
                 SUB_PATHPLAN_ERR_NULL_POINTER,
@@ -1010,8 +1053,11 @@ pub unsafe extern "C" fn sub_pathplan_plan_json(
             );
             return SUB_PATHPLAN_ERR_NULL_POINTER;
         }
-        if input_len == 0 {
-            set_last_error(SUB_PATHPLAN_ERR_INVALID_ARG, "empty JSON input");
+        if input_len == 0 || input_len > MAX_INPUT_JSON_BYTES {
+            set_last_error(
+                SUB_PATHPLAN_ERR_INVALID_ARG,
+                format!("JSON input length {input_len} outside 1..={MAX_INPUT_JSON_BYTES}"),
+            );
             return SUB_PATHPLAN_ERR_INVALID_ARG;
         }
         let bytes = match unsafe { checked_slice(input_json.cast::<u8>(), input_len, "input_json") }
@@ -1022,6 +1068,37 @@ pub unsafe extern "C" fn sub_pathplan_plan_json(
                 return code;
             }
         };
+        if ranges_overlap(
+            out_json as usize,
+            size_of::<*mut c_char>(),
+            bytes.as_ptr() as usize,
+            bytes.len(),
+        ) || (!out_len.is_null()
+            && (ranges_overlap(
+                out_json as usize,
+                size_of::<*mut c_char>(),
+                out_len as usize,
+                size_of::<usize>(),
+            ) || ranges_overlap(
+                out_len as usize,
+                size_of::<usize>(),
+                bytes.as_ptr() as usize,
+                bytes.len(),
+            )))
+        {
+            set_last_error(
+                SUB_PATHPLAN_ERR_INVALID_ARG,
+                "output pointers must not overlap each other or input_json",
+            );
+            return SUB_PATHPLAN_ERR_INVALID_ARG;
+        }
+        // SAFETY: Validated non-null, aligned, and disjoint from input above.
+        unsafe {
+            out_json.write(ptr::null_mut());
+            if !out_len.is_null() {
+                out_len.write(0);
+            }
+        }
         let text = match std::str::from_utf8(bytes) {
             Ok(s) => s,
             Err(e) => {

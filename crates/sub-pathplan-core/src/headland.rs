@@ -3727,6 +3727,14 @@ fn eval_single_leg_both_dirs(
     dem: Option<&DemGrid>,
 ) -> Result<BiLegEval, SegmentHazard> {
     let d = dist_2d(a, b);
+    if !d.is_finite() {
+        return Err(SegmentHazard::SlopeExceeded {
+            long_slope_pct: f32::INFINITY,
+            max_long_slope_pct: robot.max_long_slope_pct,
+            cross_slope_pct: 0.0,
+            max_cross_slope_pct: robot.max_cross_slope_pct,
+        });
+    }
     if d <= 1e-9 {
         return Ok(BiLegEval::zero());
     }
@@ -3793,8 +3801,16 @@ fn eval_single_leg_both_dirs(
     let ux = ((b[0] - a[0]) / d) as f32;
     let uy = ((b[1] - a[1]) / d) as f32;
     let ds_horiz = (d / (n as f64)) as f32;
-    let inv_ds_horiz = 1.0_f32 / ds_horiz;
     let ds_h2 = ds_horiz * ds_horiz;
+    if !ds_horiz.is_finite() || ds_horiz <= 0.0 || !ds_h2.is_finite() {
+        return Err(SegmentHazard::SlopeExceeded {
+            long_slope_pct: f32::INFINITY,
+            max_long_slope_pct: robot.max_long_slope_pct,
+            cross_slope_pct: 0.0,
+            max_cross_slope_pct: robot.max_cross_slope_pct,
+        });
+    }
+    let inv_ds_horiz = 1.0_f32 / ds_horiz;
     let dx_step_f64 = (b[0] - a[0]) / (n as f64);
     let dy_step_f64 = (b[1] - a[1]) / (n as f64);
 
@@ -4191,6 +4207,14 @@ fn eval_one_step_both_dirs(
     dem: &DemGrid,
 ) -> Result<BiLegEval, SegmentHazard> {
     let d = dist_2d(a, b);
+    if !d.is_finite() {
+        return Err(SegmentHazard::SlopeExceeded {
+            long_slope_pct: f32::INFINITY,
+            max_long_slope_pct: robot.max_long_slope_pct,
+            cross_slope_pct: 0.0,
+            max_cross_slope_pct: robot.max_cross_slope_pct,
+        });
+    }
     if d <= 1e-9 {
         return Ok(BiLegEval::zero());
     }

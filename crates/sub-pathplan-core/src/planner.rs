@@ -3957,7 +3957,9 @@ pub fn validate_mission(
             }
 
             // Stored slope check (in addition to independent re-integration below).
-            if seg.max_long_slope_pct > robot.max_long_slope_pct + 1e-3
+            if !seg.max_long_slope_pct.is_finite()
+                || !seg.max_cross_slope_pct.is_finite()
+                || seg.max_long_slope_pct > robot.max_long_slope_pct + 1e-3
                 || seg.max_cross_slope_pct > robot.max_cross_slope_pct + 1e-3
             {
                 violations.push(ValidationViolation {
@@ -4001,7 +4003,10 @@ pub fn validate_mission(
                     ) {
                         Ok((ev, _)) => {
                             re_sortie_wh += ev.wh;
-                            if fabs(ev.dist - seg.distance_m as f64) > 0.05 * ev.dist.max(1.0) {
+                            if !ev.dist.is_finite()
+                                || !seg.distance_m.is_finite()
+                                || fabs(ev.dist - seg.distance_m as f64) > 0.05 * ev.dist.max(1.0)
+                            {
                                 violations.push(ValidationViolation {
                                     code: String::from("DISTANCE_MISMATCH"),
                                     sortie_index: Some(sortie.sortie_index),
@@ -4013,7 +4018,10 @@ pub fn validate_mission(
                                     ),
                                 });
                             }
-                            if fabs(ev.wh - seg.energy_wh as f64) > 0.05 * ev.wh.max(0.5) {
+                            if !ev.wh.is_finite()
+                                || !seg.energy_wh.is_finite()
+                                || fabs(ev.wh - seg.energy_wh as f64) > 0.05 * ev.wh.max(0.5)
+                            {
                                 violations.push(ValidationViolation {
                                     code: String::from("ENERGY_MISMATCH"),
                                     sortie_index: Some(sortie.sortie_index),
@@ -4241,7 +4249,10 @@ pub fn validate_mission(
                             );
                             let re_wh = ev.wh + scrub;
                             re_sortie_wh += re_wh;
-                            if fabs(ev.dist - seg.distance_m as f64) > 0.05 * ev.dist.max(1.0) {
+                            if !ev.dist.is_finite()
+                                || !seg.distance_m.is_finite()
+                                || fabs(ev.dist - seg.distance_m as f64) > 0.05 * ev.dist.max(1.0)
+                            {
                                 violations.push(ValidationViolation {
                                     code: String::from("DISTANCE_MISMATCH"),
                                     sortie_index: Some(sortie.sortie_index),
@@ -4253,7 +4264,10 @@ pub fn validate_mission(
                                     ),
                                 });
                             }
-                            if fabs(re_wh - seg.energy_wh as f64) > 0.08 * re_wh.max(0.5) {
+                            if !re_wh.is_finite()
+                                || !seg.energy_wh.is_finite()
+                                || fabs(re_wh - seg.energy_wh as f64) > 0.08 * re_wh.max(0.5)
+                            {
                                 violations.push(ValidationViolation {
                                     code: String::from("ENERGY_MISMATCH"),
                                     sortie_index: Some(sortie.sortie_index),
@@ -4380,7 +4394,11 @@ pub fn validate_mission(
                         match reintegrate_fishtail_turn(&seg.waypoints, prev_row_h, robot, cfg) {
                             Ok((re_dist, re_wh, _, _)) => {
                                 re_sortie_wh += re_wh;
-                                if fabs(re_dist - seg.distance_m as f64) > 0.05 * re_dist.max(1.0) {
+                                if !re_dist.is_finite()
+                                    || !seg.distance_m.is_finite()
+                                    || fabs(re_dist - seg.distance_m as f64)
+                                        > 0.05 * re_dist.max(1.0)
+                                {
                                     violations.push(ValidationViolation {
                                         code: String::from("DISTANCE_MISMATCH"),
                                         sortie_index: Some(sortie.sortie_index),
@@ -4392,7 +4410,10 @@ pub fn validate_mission(
                                         ),
                                     });
                                 }
-                                if fabs(re_wh - seg.energy_wh as f64) > 0.10 * re_wh.max(0.5) {
+                                if !re_wh.is_finite()
+                                    || !seg.energy_wh.is_finite()
+                                    || fabs(re_wh - seg.energy_wh as f64) > 0.10 * re_wh.max(0.5)
+                                {
                                     violations.push(ValidationViolation {
                                         code: String::from("ENERGY_MISMATCH"),
                                         sortie_index: Some(sortie.sortie_index),
@@ -4490,7 +4511,11 @@ pub fn validate_mission(
                                 }
                                 let re_wh = ev.wh + extra_wh;
                                 re_sortie_wh += re_wh;
-                                if fabs(ev.dist - seg.distance_m as f64) > 0.05 * ev.dist.max(1.0) {
+                                if !ev.dist.is_finite()
+                                    || !seg.distance_m.is_finite()
+                                    || fabs(ev.dist - seg.distance_m as f64)
+                                        > 0.05 * ev.dist.max(1.0)
+                                {
                                     violations.push(ValidationViolation {
                                         code: String::from("DISTANCE_MISMATCH"),
                                         sortie_index: Some(sortie.sortie_index),
@@ -4502,7 +4527,10 @@ pub fn validate_mission(
                                         ),
                                     });
                                 }
-                                if fabs(re_wh - seg.energy_wh as f64) > 0.10 * re_wh.max(0.5) {
+                                if !re_wh.is_finite()
+                                    || !seg.energy_wh.is_finite()
+                                    || fabs(re_wh - seg.energy_wh as f64) > 0.10 * re_wh.max(0.5)
+                                {
                                     violations.push(ValidationViolation {
                                         code: String::from("ENERGY_MISMATCH"),
                                         sortie_index: Some(sortie.sortie_index),
@@ -4533,7 +4561,11 @@ pub fn validate_mission(
         }
 
         // Independent sortie energy & battery SoC reserve invariant checks.
-        if fabs(re_sortie_wh - sortie.estimated_energy_wh as f64) > 0.06 * re_sortie_wh.max(1.0) {
+        if !re_sortie_wh.is_finite()
+            || !sortie.estimated_energy_wh.is_finite()
+            || fabs(re_sortie_wh - sortie.estimated_energy_wh as f64)
+                > 0.06 * re_sortie_wh.max(1.0)
+        {
             violations.push(ValidationViolation {
                 code: String::from("ENERGY_MISMATCH"),
                 sortie_index: Some(sortie.sortie_index),
@@ -4546,7 +4578,7 @@ pub fn validate_mission(
             });
         }
         let recomputed_soc = soc_pct_after_energy(re_sortie_wh, robot);
-        if sortie.min_soc_pct + 1e-3 < robot.reserve_soc_pct {
+        if !sortie.min_soc_pct.is_finite() || sortie.min_soc_pct + 1e-3 < robot.reserve_soc_pct {
             violations.push(ValidationViolation {
                 code: String::from("SOC_RESERVE_VIOLATION"),
                 sortie_index: Some(sortie.sortie_index),
@@ -4558,7 +4590,7 @@ pub fn validate_mission(
                 ),
             });
         }
-        if recomputed_soc + 1e-2 < robot.reserve_soc_pct {
+        if !recomputed_soc.is_finite() || recomputed_soc + 1e-2 < robot.reserve_soc_pct {
             violations.push(ValidationViolation {
                 code: String::from("ENERGY_BUDGET_EXCEEDED"),
                 sortie_index: Some(sortie.sortie_index),
@@ -4570,7 +4602,10 @@ pub fn validate_mission(
                 ),
             });
         }
-        if sortie.min_soc_pct > recomputed_soc + 1.0 {
+        if !sortie.min_soc_pct.is_finite()
+            || !recomputed_soc.is_finite()
+            || sortie.min_soc_pct > recomputed_soc + 1.0
+        {
             violations.push(ValidationViolation {
                 code: String::from("SOC_MISMATCH"),
                 sortie_index: Some(sortie.sortie_index),
